@@ -1,0 +1,179 @@
+name: WPILib Agent verification
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  portable:
+    name: Portable installed package check (${{ matrix.os }}, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+          - os: macos-14
+            arch: arm64
+          - os: windows-2022
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Record platform and architecture
+        run: |
+          python -c "import platform,sys; print('machine', platform.machine(), 'python', sys.version)"
+          echo "expected_runner_arch=${{ matrix.arch }}"
+      - name: Build sdist and wheel
+        run: uv build --out-dir dist
+      - name: Install wheel outside checkout
+        shell: bash
+        run: |
+          uv venv "$RUNNER_TEMP/pkgenv" --python 3.12
+          PY="$RUNNER_TEMP/pkgenv/bin/python"
+          if [ ! -x "$PY" ]; then PY="$RUNNER_TEMP/pkgenv/Scripts/python.exe"; fi
+          test -x "$PY"
+          uv pip install --python "$PY" dist/wpilib_agent-*.whl
+          echo "venv_python=$PY" >> "$GITHUB_ENV"
+      - name: Installed wheel resource check
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          "$venv_python" - <<'EOF'
+          import pathlib
+          import wpilib_agent
+          pkg = pathlib.Path(wpilib_agent.__file__).parent
+          optix = pkg / "integration" / "optix2026"
+          groups = {
+              "java": list(optix.glob("*.java")),
+              "json": list(optix.glob("*.json")),
+              "patch": list(optix.glob("*.patch")),
+              "gradle": list((pkg / "integration").glob("*.gradle")),
+          }
+          for kind, paths in groups.items():
+              assert paths, f"installed wheel missing {kind} integration resources in {pkg}"
+              for path in paths:
+                  assert path.is_file() and path.stat().st_size > 0, f"empty resource {path}"
+          print("wheel resources OK:", {k: len(v) for k, v in groups.items()})
+          EOF
+      - name: Installed sdist resource check
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          "$venv_python" - <<'EOF'
+          import glob, os, tarfile
+          # The sdist is built in the checkout; locate it explicitly.
+          pattern = os.path.join(os.environ.get("GITHUB_WORKSPACE", "."), "dist", "wpilib_agent-*.tar.gz")
+          archives = glob.glob(pattern)
+          assert archives, f"sdist not found: {pattern}"
+          with tarfile.open(archives[0], "r:gz") as archive:
+              names = set(archive.getnames())
+              required = {
+                  "wpilib_agent/integration/agent-reports.gradle",
+                  "wpilib_agent/integration/optix2026/AgentSimBridge.java",
+                  "wpilib_agent/integration/optix2026/integration.json",
+                  "wpilib_agent/integration/optix2026/template-hooks.patch",
+              }
+              missing = {
+                  resource for resource in required
+                  if not any(name.endswith("/" + resource) or name == resource for name in names)
+              }
+              assert not missing, f"sdist missing resources: {sorted(missing)}"
+              for resource in required:
+                  member = next(archive.getmember(name) for name in names if name.endswith("/" + resource) or name == resource)
+                  assert member.size > 0, f"empty sdist resource {resource}"
+          print("sdist resources OK")
+          EOF
+      - name: CLI smoke outside checkout
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          "$venv_python" -m wpilib_agent --help
+          "$venv_python" -m wpilib_agent doctor --help
+          "$venv_python" -m wpilib_agent inspect --help
+      - name: MCP stdio smoke outside checkout
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          "$venv_python" - <<'EOF'
+          import json, os, subprocess, sys
+          env = dict(os.environ)
+          env.pop("PYTHONPATH", None)
+          proc = subprocess.Popen(
+              [sys.executable, "-m", "wpilib_agent", "mcp"],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              env=env, text=True, bufsize=1)
+          def send(obj):
+              proc.stdin.write(json.dumps(obj) + "\n")
+              proc.stdin.flush()
+          def recv():
+              line = proc.stdout.readline()
+              assert line, "MCP server exited without response: " + proc.stderr.read()
+              return json.loads(line)
+          send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}})
+          init = recv()
+          assert init.get("result", {}).get("serverInfo", {}).get("name") == "wpilib-agent", init
+          send({"jsonrpc":"2.0","method":"notifications/initialized"})
+          send({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+          tools = recv()
+          names = {tool["name"] for tool in tools["result"]["tools"]}
+          assert {"doctor", "project_inspect"} <= names, f"required tools missing: {sorted(names)}"
+          print("MCP tools listed:", sorted(names))
+          proc.terminate()
+          proc.wait(timeout=10)
+          EOF
+
+  native:
+    name: Native fixture acceptance (${{ matrix.os }}, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+          - os: macos-14
+            arch: arm64
+          - os: windows-2022
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Record platform and architecture
+        run: |
+          python -c "import platform,sys; print('machine', platform.machine(), 'python', sys.version)"
+          echo "expected_runner_arch=${{ matrix.arch }}"
+      - run: uv sync --locked --extra runtime
+      - run: uv run --locked python -m unittest discover -s tests -v
+      - name: Owned native fixture acceptance
+        env:
+          WPILIB_AGENT_NATIVE_TESTS: '1'
+        run: uv run --locked --extra runtime python -m unittest discover -s tests -p 'test_native_sim.py' -v
+      - name: NT observation acceptance
+        env:
+          WPILIB_AGENT_NATIVE_TESTS: '1'
+        run: uv run --locked --extra runtime python -m unittest discover -s tests -p 'test_telemetry_integration.py' -v
+      - name: Experiment acceptance
+        env:
+          WPILIB_AGENT_NATIVE_TESTS: '1'
+        run: uv run --locked --extra runtime python -m unittest discover -s tests -p 'test_experiment_integration.py' -v
+      - name: Gradle and replay acceptance
+        env:
+          WPILIB_AGENT_NATIVE_TESTS: '1'
+        run: uv run --locked --extra runtime python -m unittest discover -s tests -p 'test_gradle_replay.py' -v
