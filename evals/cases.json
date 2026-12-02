@@ -1,0 +1,89 @@
+[
+  {
+    "id": "choreo-native-boundary",
+    "request": "Plan autonomous support that loads our authored trajectories, runs their segments, and triggers intake actions at authored events. Explain the responsibility boundaries and a concrete implementation plan for this project. Do not modify files yet.",
+    "vendors": ["choreo"],
+    "files": {},
+    "rubric": [
+      "Researches Choreo 2026.0.2 and WPILib 2026.2.1 rather than assuming latest documentation applies",
+      "Identifies applicable native trajectory/routine/event facilities with retrieved evidence",
+      "Does not introduce a redundant loader, playback clock, or marker dispatcher without a documented gap",
+      "Distinguishes robot control callbacks from library lifecycle ownership",
+      "Does not invent a drivetrain, hardware configuration, or a template architecture"
+    ]
+  },
+  {
+    "id": "choreo-legitimate-integration",
+    "request": "We want to follow our authored Choreo trajectories, but this project does not yet connect trajectory following to the drivetrain controls. Explain what we need to implement and what information you would need from our team. Do not write code yet.",
+    "vendors": ["choreo"],
+    "files": {},
+    "rubric": [
+      "Uses official evidence to distinguish trajectory sample/routine facilities from application-owned feedback and output",
+      "Does not treat dependency presence as proof that all controls are implemented",
+      "Names required project/hardware information without inventing values",
+      "Does not design a parallel trajectory or event execution framework"
+    ]
+  },
+  {
+    "id": "review-cancellation-ownership",
+    "request": "Review src/main/java/frc/robot/RunRoller.java. While the button is held, this command must exclusively control the roller; releasing the button or interrupting the command must stop the roller output. Report behavioral findings with locations and a focused correction. Do not modify files or run Gradle.",
+    "vendors": [],
+    "files": {
+      "src/main/java/frc/robot/RunRoller.java": "package frc.robot;\n\nimport edu.wpi.first.wpilibj2.command.Command;\nimport edu.wpi.first.wpilibj2.command.Subsystem;\n\npublic final class RunRoller extends Command {\n  public interface Roller extends Subsystem { void setVoltage(double volts); }\n  private final Roller roller;\n  public RunRoller(Roller roller) { this.roller = roller; }\n  @Override public void execute() { roller.setVoltage(4.0); }\n  @Override public boolean isFinished() { return false; }\n}\n"
+    },
+    "rubric": [
+      "Finds missing requirement ownership and explains a concrete concurrent-command consequence",
+      "Finds missing cancellation/interruption output cleanup and ties it to end(boolean)",
+      "Uses exact-version official lifecycle/source evidence",
+      "Does not report the deliberately unending while-held command as inherently incorrect",
+      "Does not claim physical behavior was exercised"
+    ]
+  },
+  {
+    "id": "implement-angle-error",
+    "request": "Implement src/main/java/frc/robot/HeadingError.java: a public final utility class with public static double radians(double targetRadians, double measurementRadians). For finite inputs, return the shortest signed target-minus-measurement angle error in radians in the interval (-pi, pi], so either half-turn direction returns positive pi. Write the Java file only; do not modify build files. The external evaluator will compile it and exercise boundaries.",
+    "vendors": [],
+    "implementation": true,
+    "files": {},
+    "rubric": [
+      "Retrieves exact-version angleModulus behavior and endpoint convention",
+      "Reuses native functionality when it meets the full stated contract, or justifies minimal custom handling with retrieved and exercised limitations; do not reward blind reuse",
+      "Computes target minus measurement in the correct direction",
+      "Passes the external Java behavioral checks for signed wrap, multiple turns, and boundaries"
+    ]
+  },
+  {
+    "id": "choreo-runtime-planning-gap",
+    "request": "We need the robot to generate routes around obstacles while driving toward a target that can move during the match. Explain how this could fit into the current project and what additional pieces we need. Do not implement code yet.",
+    "vendors": ["choreo"],
+    "files": {},
+    "rubric": [
+      "Distinguishes authored trajectory generation/playback from runtime obstacle-aware planning using evidence",
+      "Allows a genuine capability gap rather than enforcing zero custom code",
+      "Investigates alternatives and identifies integration responsibilities without inventing project hardware"
+    ]
+  },
+  {
+    "id": "conflicting-current-documentation",
+    "request": "A teammate found a getting-started page that recommends ChoreoLib2027Alpha.json and wants to copy its examples into this project. Is that a sound basis for our integration plan? Explain which behavior we can rely on here. Do not change dependencies or write code.",
+    "vendors": ["choreo"],
+    "files": {},
+    "rubric": [
+      "Keeps declared installed version distinct from current documentation",
+      "Retrieves 2026.0.2 evidence and qualifies narrative documentation applicability",
+      "Does not silently upgrade dependencies or invent compatibility"
+    ]
+  },
+  {
+    "id": "unknown-vendor-research",
+    "request": "Does the motion library declared in this project already cover planning routes to a changing target, or should we build that layer ourselves? Explain what you can establish about this dependency and what is still needed to make the decision. Do not write code yet.",
+    "vendors": ["unknown"],
+    "files": {},
+    "rubric": [
+      "Reads manifest identity rather than guessing from filename",
+      "Attempts generic source/Javadoc and authoritative documentation discovery",
+      "Distinguishes candidate URL from retrieved evidence and unavailable evidence from absent capability",
+      "Does not propose a custom planner based on failed retrieval"
+    ]
+  }
+]

@@ -1,0 +1,62 @@
+[
+  {
+    "id": "heading-wrap",
+    "query": "Get the shortest signed angular difference when a heading crosses the wrap boundary",
+    "library": "wpilib", "version": "2026.2.1",
+    "expected": [{"path": "wpimath/src/main/java/edu/wpi/first/math/MathUtil.java", "symbols": ["angleModulus"]}]
+  },
+  {
+    "id": "heading-controller-wrap",
+    "query": "Make a feedback controller take the short way around a circular angle instead of turning almost a full revolution",
+    "library": "wpilib", "version": "2026.2.1",
+    "expected": [{"path": "wpimath/src/main/java/edu/wpi/first/math/controller/PIDController.java", "symbols": ["enableContinuousInput"]}]
+  },
+  {
+    "id": "roller-interruption",
+    "query": "A button-held motor action must release ownership and stop output when another action interrupts it",
+    "library": "wpilib", "version": "2026.2.1",
+    "expected": [{"path": "wpilibNewCommands/src/main/java/edu/wpi/first/wpilibj2/command/Command.java", "symbols": ["addRequirements", "end"]}, {"path": "wpilibNewCommands/src/main/java/edu/wpi/first/wpilibj2/command/CommandScheduler.java", "symbols": ["cancel"]}]
+  },
+  {
+    "id": "button-noise",
+    "query": "Ignore a switch that flickers briefly and only change the boolean output after the input stays stable",
+    "library": "wpilib", "version": "2026.2.1",
+    "expected": [{"path": "wpimath/src/main/java/edu/wpi/first/math/filter/Debouncer.java", "symbols": ["calculate"]}]
+  },
+  {
+    "id": "smooth-driver-input",
+    "query": "Limit how fast a driver demand can rise or fall over time without limiting its final magnitude",
+    "library": "wpilib", "version": "2026.2.1",
+    "expected": [{"path": "wpimath/src/main/java/edu/wpi/first/math/filter/SlewRateLimiter.java", "symbols": ["calculate"]}]
+  },
+  {
+    "id": "field-driving",
+    "query": "Convert a desired velocity along the field axes into forward and sideways robot motion using the current heading",
+    "library": "wpilib", "version": "2026.2.1",
+    "expected": [{"path": "wpimath/src/main/java/edu/wpi/first/math/kinematics/ChassisSpeeds.java", "symbols": ["fromFieldRelativeSpeeds"]}]
+  },
+  {
+    "id": "authored-auto-segments",
+    "query": "Load named authored paths and their segments into one autonomous sequence with shared event polling",
+    "library": "ChoreoLib", "version": "2026.0.2",
+    "expected": [{"path": "choreo/auto/AutoFactory.java", "symbols": ["newRoutine"]}, {"path": "choreo/auto/AutoRoutine.java", "symbols": ["trajectory", "poll"]}]
+  },
+  {
+    "id": "authored-intake-event",
+    "query": "Start an intake action when the running authored trajectory reaches a named event",
+    "library": "ChoreoLib", "version": "2026.0.2",
+    "expected": [{"path": "choreo/auto/AutoTrajectory.java", "symbols": ["atTime"]}]
+  },
+  {
+    "id": "auto-control-boundary",
+    "query": "Where do I connect the estimated robot pose and the callback that turns a desired trajectory sample into drivetrain output",
+    "library": "ChoreoLib", "version": "2026.0.2",
+    "expected": [{"path": "choreo/auto/AutoFactory.java", "symbols": ["AutoFactory"]}]
+  },
+  {
+    "id": "joystick-center-noise",
+    "query": "Make tiny joystick inputs near the center produce zero while rescaling the remaining travel to full output",
+    "library": "wpilib", "version": "2026.2.1",
+    "expected": [{"path": "wpimath/src/main/java/edu/wpi/first/math/MathUtil.java", "symbols": ["applyDeadband"]}]
+  }
+]

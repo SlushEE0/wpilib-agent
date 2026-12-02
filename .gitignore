@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.evaluation-runs/
+WPILib-Agent-PlanMode-Handoff.zip
+.DS_Store
+.gradle/
+*.wpilog

@@ -1,0 +1,442 @@
+"""Run recorded, bounded stimulus against one owned desktop session."""
+import asyncio
+import hashlib
+from itertools import groupby
+import json
+import math
+from pathlib import Path
+import time
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .assertions import Assertion, evaluate
+from .clock import ClockMap
+from .jobs import _finish as complete_cleanup
+from .nt_process import ObserverProcess
+from .simulation import neutral, patched_port
+from .workspace import OperationError
+
+PORT = Annotated[int, Field(ge=0, le=5)]
+NT_PREFIX = "/AdvantageKit"
+OBSERVED = "/RealOutputs/WPILibAgent/ObservedState"
+MARKERS = "/RealOutputs/WPILibAgent/Events"
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    at_s: float = Field(ge=0)
+
+
+class Hid(Input):
+    kind: Literal["hid"]
+    port: PORT
+    axes: dict[str, float] = Field(default_factory=dict, max_length=12)
+    buttons: dict[str, bool] = Field(default_factory=dict, max_length=32)
+    povs: dict[str, int] = Field(default_factory=dict, max_length=12)
+    connected: bool | None = None
+
+
+class Mode(Input):
+    kind: Literal["mode"]
+    mode: Literal["disabled", "teleop", "autonomous", "test"]
+    enabled: bool
+
+
+class Release(Input):
+    kind: Literal["release"]
+    port: PORT | None = None
+
+
+class Scenario(BaseModel):
+    model_config = Input.model_config
+    name: str = Field(min_length=1, max_length=80)
+    duration_s: float = Field(ge=.1, le=120)
+    inputs: list[Annotated[Hid | Mode | Release, Field(discriminator="kind")]] = Field(max_length=512)
+    observe: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r"^/[^*?\[\]]+$")]] = Field(min_length=1, max_length=32)
+    assertions: list[Assertion] = Field(max_length=32)
+
+    @model_validator(mode="after")
+    def schedule_is_valid(self):
+        times = [action.at_s for action in self.inputs]
+        if times != sorted(times) or (times and times[-1] >= self.duration_s):
+            raise ValueError("Inputs must be ordered and strictly before experiment end")
+        if len(set(self.observe)) != len(self.observe):
+            raise ValueError("Observe topics must be unique")
+        for assertion in self.assertions:
+            if assertion.window_s[1] > self.duration_s:
+                raise ValueError("Assertion windows must be inside the experiment")
+        for _, actions in groupby(self.inputs, key=lambda action: action.at_s):
+            try:
+                _merge([neutral(p) for p in range(6)], "disabled", False, list(actions))
+            except OperationError as error:
+                raise ValueError(str(error)) from error
+        return self
+
+
+def _merge(ports, mode, enabled, actions):
+    ports = list(ports)
+    touched = set()
+    events = []
+    for action in actions:
+        if isinstance(action, Mode):
+            if "mode" in touched or (action.mode == "disabled" and action.enabled):
+                raise OperationError("INVALID_ARGUMENT", "Conflicting or invalid mode")
+            touched.add("mode")
+            mode, enabled = action.mode, action.enabled
+            events.append(("mode.request", {"mode": mode, "enabled": enabled}))
+            continue
+        selected = range(6) if action.port is None else (action.port,)
+        for port in selected:
+            if isinstance(action, Release):
+                if any(key[0] == port for key in touched if isinstance(key, tuple)):
+                    raise OperationError("INVALID_ARGUMENT", "Release conflicts with equal-time input")
+                touched.add((port, "all"))
+                ports[port] = neutral(port, ports[port]["connected"])
+                continue
+            changes = [(name, key, value) for name in ("axes", "buttons", "povs") for key, value in getattr(action, name).items()]
+            if action.connected is not None:
+                changes.append(("connected", "", action.connected))
+            if ((port, "all") in touched or (action.connected is False and any(key[0] == port for key in touched if isinstance(key, tuple))) or
+                    (not ports[port]["connected"] and (port, "connected", "") in touched)):
+                raise OperationError("INVALID_ARGUMENT", "Conflicting equal-time HID state")
+            for name, key, value in changes:
+                identity = (port, name, key)
+                if identity in touched:
+                    raise OperationError("INVALID_ARGUMENT", "Conflicting equal-time HID control")
+                touched.add(identity)
+                kind = {"axes": "hid.axis.set", "buttons": "hid.button.press" if value else "hid.button.release",
+                        "povs": "hid.pov.set", "connected": "hid.connection"}[name]
+                events.append((kind, {"port": port, "index": key, "value": value}))
+            ports[port] = patched_port(ports[port], **action.model_dump(include={"axes", "buttons", "povs", "connected"}))
+        if isinstance(action, Release):
+            events.append(("hid.release_all", {"port": action.port}))
+    return ports, mode, enabled, events
+
+
+def _event(session, run, kind, *, requested=None, accepted=None, observed=None, details=None, status="observed"):
+    return {"session_id": session.id, "run_id": run.run_id, "event_id": str(uuid4()), "kind": kind,
+            "origin": "host", "host_monotonic_ns": time.monotonic_ns(), "requested_at_ns": requested,
+            "accepted_at_ns": accepted, "observed_in_robot_at_us": observed, "sim_time_us": None,
+            "nt_server_time_us": None, "time_uncertainty_us": None, "details": details, "status": status}
+
+
+async def _markers(session, events):
+    for index in range(0, len(events), 8):
+        async with session.lock:
+            await session.exchange("marker", {"events": events[index:index + 8]})
+
+
+def _samples(path, clock, start_ns):
+    rows, missing = [], set()
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            row = json.loads(line)
+            if row.get("kind") != "sample":
+                continue
+            stamp = row.get("server_time_us")
+            mapped = clock.at_cycle(stamp) if stamp is not None else None
+            if mapped is None:
+                continue
+            value = row["value"]
+            epoch = [row["connection_generation"], row["generation"]]
+            at = (mapped["host_ns"] - start_ns) / 1e9
+            topic = row["topic"]
+            evidence = {"capture_path": str(path), "seq": row["seq"], "server_time_us": stamp}
+            unit = row.get("unit") or "unitless"
+            if topic == NT_PREFIX + OBSERVED:
+                for port in json.loads(value)["ports"]:
+                    rows.append(dict(topic=f'/WPILibAgent/HID/{port["port"]}', value=port, at_s=at,
+                                     unit="unitless", epoch=epoch, initial=row["initial"], evidence=evidence))
+            else:
+                rows.append(dict(topic=topic, value=value, at_s=at, unit=unit, epoch=epoch,
+                                 initial=row["initial"], evidence=evidence))
+    rows.sort(key=lambda row: row["at_s"])
+    return rows
+
+
+def _reconcile(path, expected):
+    from wpiutil.log import DataLogReader
+    from .logs import validate_log
+
+    evidence = validate_log(Path(path))
+    entries, markers, hid_cycles = {}, {}, set()
+    for record in DataLogReader(str(path)):
+        if record.isStart():
+            item = record.getStartData()
+            entries[item.entry] = item.name
+        elif not record.isControl():
+            name = entries.get(record.getEntry())
+            if name == MARKERS:
+                for event in record.getStringArray():
+                    decoded = json.loads(event)
+                    if decoded.get("event_id") in expected and decoded.get("origin") == "host":
+                        markers[decoded["event_id"]] = record.getTimestamp()
+            elif name == OBSERVED:
+                hid_cycles.add(record.getTimestamp())
+    deltas = [abs(markers[key] - stamp) for key, stamp in expected.items() if key in markers and stamp in hid_cycles]
+    return {"log_sha256": evidence["sha256"], "marker_count": len(markers), "expected_markers": len(expected),
+            "max_hid_marker_delta_us": max(deltas, default=None),
+            "verified": len(deltas) == len(expected) and max(deltas, default=0) <= 40000}
+
+def _capture_ended(capture):
+    if capture.cancelled():
+        raise OperationError("NT_DISCONNECTED", "Capture was cancelled before the scenario completed")
+    error = capture.exception()
+    if error is not None:
+        raise error
+    raise OperationError("NT_DISCONNECTED", "Capture ended before the scenario completed")
+
+
+async def _wait_until(capture, deadline_ns):
+    """Wait for one schedule offset, abandoning the scenario the instant capture ends."""
+    delay = (deadline_ns - time.monotonic_ns()) / 1e9
+    if delay > 0:
+        sleeper = asyncio.ensure_future(asyncio.sleep(delay))
+        try:
+            done, _ = await asyncio.wait({sleeper, capture}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeper.cancel()
+            await asyncio.gather(sleeper, return_exceptions=True)
+        if capture not in done:
+            return
+    if capture.done():
+        _capture_ended(capture)
+
+
+def _neutral_observed(observed):
+    ports = observed.get("ports") or []
+    return (observed.get("mode") == "disabled" and not observed.get("enabled") and len(ports) == 6
+            and all(port == neutral(port["port"], port["connected"]) for port in ports))
+
+
+async def _neutralize(sim, session):
+    """Discard all prior manual state before the scenario clock starts."""
+    async with session.lock:
+        sim.active(session.id)
+        session.mode_until = session.hid_until = None
+        session.ports = [neutral(port["port"], port["connected"]) for port in session.ports]
+        session.mode, session.enabled = "disabled", False
+        await session.send_state(.04)
+    deadline = time.monotonic() + 1.5
+    while True:
+        async with session.lock:
+            observed = (await session.exchange("heartbeat", {}))["observed"]
+        if _neutral_observed(observed):
+            return
+        if time.monotonic() >= deadline:
+            raise OperationError("SCENARIO_INCONCLUSIVE", "Simulator never observed the neutral baseline")
+        await asyncio.sleep(.04)
+
+
+def _diagnose(result, code, message):
+    """Record a cleanup problem without hiding the primary failure."""
+    result.setdefault("cleanup_errors", []).append({"code": code, "message": message})
+
+
+async def _teardown(sim, session, run, result, events, capture, observer, *, owned=True):
+    """Stop the owned simulator and persist evidence whatever failed."""
+    if capture is not None:
+        if not capture.done():
+            capture.cancel()
+        await asyncio.gather(capture, return_exceptions=True)
+        if capture.done() and not capture.cancelled():
+            # Retrieve the terminal error so asyncio does not report it as unhandled.
+            capture.exception()
+    if observer is not None:
+        try:
+            await observer.close()
+        except Exception as error:
+            _diagnose(result, getattr(error, "code", "NT_DISCONNECTED"), f"Observation cleanup failed: {error}")
+    # The writer lease stays held until the simulator is stopped, so no manual
+    # input can race the shutdown. Each step survives the previous one failing.
+    try:
+        if owned and session.state not in {"STOPPED", "FAILED", "CANCELLED"}:
+            await sim.stop(session.id, cancel=True)
+    except Exception as error:
+        _diagnose(result, getattr(error, "code", "SIM_STALL"), f"Simulator cleanup failed: {error}")
+    try:
+        async with session.lock:
+            if owned:
+                session.experiment_reserved = False
+                session.experiment_until = None
+                session.mode_until = session.hid_until = None
+                session.ports = [neutral(port["port"], port["connected"]) for port in session.ports]
+                session.mode, session.enabled = "disabled", False
+    except Exception as error:
+        _diagnose(result, getattr(error, "code", "SIM_STALL"), f"Lease release failed: {error}")
+        if owned:
+            session.experiment_reserved = False
+            session.experiment_until = None
+    timeline = [*events, *({"kind": "clock.anchor", **anchor} for anchor in list(session.anchors))]
+    try:
+        run.write("timeline.jsonl", "".join(json.dumps(event, allow_nan=False) + "\n" for event in timeline),
+                  media_type="application/x-ndjson")
+        result["timeline_index_path"] = str(run.path / "timeline.jsonl")
+    except Exception as error:
+        _diagnose(result, getattr(error, "code", "SCENARIO_INCONCLUSIVE"),
+                  f"Timeline evidence was not written: {error}")
+    if result.get("cleanup_errors"):
+        if result["outcome"] == "passed":
+            result["outcome"] = "inconclusive"
+        result["confidence"] = "limited"
+    result["run_manifest_path"] = str(run.path / "run_manifest.json")
+    try:
+        run.update(experiment=result)
+    except Exception as error:
+        _diagnose(result, "SCENARIO_INCONCLUSIVE", f"Manifest update failed: {error}")
+        result["outcome"] = "error"
+    try:
+        partial = result["outcome"] in {"interrupted", "error"}
+        run.finish({"interrupted": "cancelled", "error": "failed"}.get(result["outcome"], "completed"),
+                   partial=partial,
+                   error=result.get("diagnostic_summary") if partial else None)
+    except Exception as error:
+        _diagnose(result, "SCENARIO_INCONCLUSIVE", f"Manifest finalization failed: {error}")
+        result["outcome"] = "error"
+
+
+async def execute(sim, session, run, scenario, raw):
+    observer = None
+    capture = None
+    expected = {}
+    events = []
+    jitter = []
+    result = {"experiment_id": run.run_id, "session_id": session.id, "outcome": "error", "confidence": "limited",
+              "time_basis": "wall-clock with measured jitter"}
+    try:
+        owned = getattr(session, "experiment_reserved", False) is True
+        if not owned:
+            raise OperationError("BUSY", "Simulator input lease is owned by another operation")
+        sim.active(session.id)
+        if getattr(session, "run", None) is not None:
+            session.run.update(linked_experiment_id=run.run_id)
+        source = json.dumps(raw, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        run.write("scenario.json", source, media_type="application/json")
+        result["scenario_sha256"] = hashlib.sha256(source.encode()).hexdigest()
+        observer = await ObserverProcess.open("127.0.0.1", 5810)
+        for _ in range(40):
+            catalog = await observer.request("list_topics", prefix=NT_PREFIX + "/Timestamp")
+            if catalog.get("connected"):
+                break
+            await asyncio.sleep(.05)
+        telemetry = list(dict.fromkeys([*scenario.observe, NT_PREFIX + OBSERVED, NT_PREFIX + "/Timestamp"]))
+        capture = asyncio.create_task(observer.request("capture", root=str(run.store.root),
+            data_dir=str(run.store.directory.parent.parent), topics=telemetry,
+            duration_s=scenario.duration_s + 2.4, sample_limit=100000, max_rate_hz=200))
+        await _wait_until(capture, time.monotonic_ns() + 500_000_000)
+        # Neutralize only once capture is warm so the baseline is the last state
+        # preceding the stimulus; any manual state is discarded here.
+        await _neutralize(sim, session)
+        start_ns = time.monotonic_ns()
+        end_ns = start_ns + round(scenario.duration_s * 1e9)
+        async with session.lock:
+            sim.active(session.id)
+            # The timed window starts only now, after the neutral baseline.
+            session.experiment_until = end_ns / 1e9
+            remaining = session.experiment_until - time.monotonic()
+            if remaining < .04:
+                raise OperationError("SCENARIO_INCONCLUSIVE", "Scenario deadline passed before the baseline transfer")
+            await session.send_state(min(1., remaining))
+        opening = [_event(session, run, kind) for kind in ("session.start", "build.done", "sim.ready", "nt.capture.start")]
+        await _markers(session, opening)
+        events.extend(opening)
+        for at, group in groupby(scenario.inputs, key=lambda action: action.at_s):
+            deadline = start_ns + round(at * 1e9)
+            await _wait_until(capture, deadline)
+            jitter.append(max(0, time.monotonic_ns() - deadline) / 1e6)
+            result["max_input_jitter_ms"] = round(max(jitter), 3)
+            async with session.lock:
+                sim.active(session.id)
+                ports, mode, enabled, changes = _merge(session.ports, session.mode, session.enabled, list(group))
+                # Check the absolute deadline under the lease lock immediately before
+                # mutating or transmitting: a late enabled-state lease is never sent.
+                remaining = session.experiment_until - time.monotonic()
+                if remaining < .04:
+                    raise OperationError("SCENARIO_INCONCLUSIVE", "Scenario deadline passed before input transmission")
+                session.ports, session.mode, session.enabled = ports, mode, enabled
+                accepted = time.monotonic_ns()
+                ack = await session.send_state(remaining)
+                stamped = [_event(session, run, kind, requested=deadline, accepted=accepted,
+                                  observed=ack["cycle_us"], details=details) for kind, details in changes]
+                for index in range(0, len(stamped), 8):
+                    await session.exchange("marker", {"events": stamped[index:index + 8]})
+            events.extend(stamped)
+            expected.update({event["event_id"]: ack["cycle_us"] for event in stamped})
+        await _wait_until(capture, end_ns)
+        # Final neutralization is a disabled-only release: it never grants or renews an
+        # enabled lease, and it precedes simulator shutdown that logs the neutral cycle.
+        async with session.lock:
+            session.mode, session.enabled = "disabled", False
+            session.ports = [neutral(p["port"], p["connected"]) for p in session.ports]
+            await session.send_state(.04)
+        summary = await capture
+        await asyncio.sleep(1.05)
+        artifact = run.store.resolve_file(run.store.runs_dir / summary["run_id"] / summary["path"])
+        with artifact.open("rb") as stream:
+            run.write("capture.jsonl", stream.read(32 * 1024**2 + 1), media_type="application/x-ndjson")
+        clock = ClockMap(session.anchors)
+        rows = await asyncio.to_thread(_samples, artifact, clock, start_ns)
+        missing = set(scenario.observe) - {row["topic"] for row in rows}
+        uncertain = set(scenario.observe) if (summary["partial"] or summary["possible_upstream_loss"] or any(summary["filtered"].values())) else set()
+        quality = clock.quality()
+        cycle_times = sorted(row["at_s"] for row in rows if row["topic"] == NT_PREFIX + "/Timestamp")
+        cycle_continuous = bool(cycle_times and cycle_times[0] <= .1 and cycle_times[-1] >= scenario.duration_s - .1
+                                and all(b - a <= .1 for a, b in zip(cycle_times, cycle_times[1:])))
+        evaluation = evaluate(scenario.assertions, rows, missing=missing, uncertain=uncertain,
+                              ak_continuous=cycle_continuous, possible_loss=summary["possible_upstream_loss"],
+                              upstream_loss_count=summary.get("upstream_loss_count"),
+                              clock_uncertainty_s=(quality["uncertainty_us"] / 1e6 if quality.get("uncertainty_us") is not None else None))
+        assertions = evaluation["assertions"]
+        decision = evaluation["status"]
+        if not quality["valid"] and decision == "passed":
+            decision = "inconclusive"
+        closing = [_event(session, run, "nt.capture.stop")]
+        for item in assertions:
+            label = {"passed": "pass", "failed": "fail"}.get(item["status"], item["status"])
+            closing.append(_event(session, run, "assert." + label, details={"name": item.get("name")}))
+        closing.append(_event(session, run, "session.stop"))
+        await _markers(session, closing)
+        events.extend(closing)
+        stopped = await sim.stop(session.id)
+        log_path = stopped.get("robot_wpilog_path")
+        log_copy = None
+        if log_path is not None:
+            with Path(log_path).open("rb") as source_log:
+                log_copy = run.file("robot.wpilog")
+                with log_copy.open("xb") as target:
+                    while chunk := source_log.read(1024 * 1024):
+                        run.check_quota(len(chunk))
+                        target.write(chunk)
+            run.register("robot.wpilog", media_type="application/x-wpilog")
+        if stopped["state"] != "STOPPED":
+            raise OperationError("SIM_STALL", "Experiment could not verify clean simulator shutdown",
+                                 session_state=stopped["state"], robot_wpilog_path=log_path)
+        if log_copy is None:
+            raise OperationError("LOG_FORMAT", "Experiment did not produce a robot WPILOG")
+        same_log = await asyncio.to_thread(_reconcile, str(log_copy), expected)
+        if not same_log["verified"]:
+            decision = "inconclusive" if decision == "passed" else decision
+        result.update(outcome=decision, confidence="full" if decision == "passed" else "limited",
+                      assertions=assertions, available_topics=sorted(set(scenario.observe) - missing),
+                      missing_topics=sorted(missing), clock_sync_quality=quality, same_log=same_log,
+                      marker_preliminary=not same_log["verified"],
+                      robot_wpilog_path=str(log_copy), capture_path=str(run.path / "capture.jsonl"))
+    except asyncio.CancelledError:
+        result["outcome"] = "interrupted"
+        raise
+    except Exception as error:
+        code = getattr(error, "code", "SCENARIO_INCONCLUSIVE")
+        result["outcome"] = "inconclusive" if code in {"SCENARIO_INCONCLUSIVE", "CLOCK_UNSYNCED"} else "error"
+        result["diagnostic_summary"] = {"code": code, "message": str(error)}
+    finally:
+        # Teardown must finish even under repeated cancellation, and each step must
+        # survive an earlier cleanup failure (observer, simulator, artifacts).
+        teardown = asyncio.ensure_future(_teardown(sim, session, run, result, events, capture, observer, owned=owned))
+        try:
+            await complete_cleanup(teardown)
+        except asyncio.CancelledError:
+            result["outcome"] = "interrupted"
+            raise
+    return result

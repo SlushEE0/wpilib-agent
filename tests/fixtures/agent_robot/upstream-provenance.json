@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "purpose": "Synthetic guarded desktop simulation/replay fixture, not deployable robot code",
+  "pins": {
+    "java": 17,
+    "gradle": "8.11",
+    "gradlerio": "2026.2.1",
+    "wpilib": "2026.2.1",
+    "advantagekit": "26.0.1",
+    "gson": "2.13.2"
+  },
+  "upstream_files": [
+    {
+      "path": "gradlew",
+      "url": "https://raw.githubusercontent.com/gradle/gradle/v8.11.0/gradlew",
+      "sha256": "9cbbb4d68ff7fb5211c4d58f598ac9d8664c05fdcd1e5f59b7f2c3ac1ee00af0",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "gradlew.bat",
+      "url": "https://raw.githubusercontent.com/gradle/gradle/v8.11.0/gradlew.bat",
+      "sha256": "0f3ed8f03b50934cb8c48b15a470d5c20a30a5385825e48b55bcc8ea3d8f8e18",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "gradle/wrapper/gradle-wrapper.jar",
+      "url": "https://raw.githubusercontent.com/gradle/gradle/v8.11.0/gradle/wrapper/gradle-wrapper.jar",
+      "sha256": "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046",
+      "license": "Apache-2.0"
+    },
+    {
+      "path": "licenses/Gradle-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/gradle/gradle/v8.11.0/LICENSE",
+      "sha256": "9536d88ea948603d18e232a13f5958d67807cd80828036b082bff171d2cf0703"
+    },
+    {
+      "path": "vendordeps/AdvantageKit.json",
+      "url": "https://github.com/Mechanical-Advantage/AdvantageKit/releases/download/v26.0.1/AdvantageKit.json",
+      "sha256": "8e23470b6bade862cd09fa4c1ec0eb39cc10a84ebe87b5f47134923f54522701",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "path": "licenses/AdvantageKit-LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/Mechanical-Advantage/AdvantageKit/v26.0.1/LICENSE",
+      "sha256": "05f4d82b09d43509887b5b65ef4adf0da609c2c2e32c8c65fca1e9ccbb26354b"
+    }
+  ],
+  "bridge_sources": "../../../wpilib_agent/integration/optix2026 (override with -PagentBridgeSources=/absolute/path when copying fixture)",
+  "preparation_task": "simulateExternalJavaRelease",
+  "jar": "build/libs/agent-fixture.jar",
+  "main_class": "frc.robot.Main",
+  "simulation_output": "${logDirectory}/robot.wpilog",
+  "replay_output": "${replayOutput} (must not exist)",
+  "console_marker": "WPILIB_AGENT_FIXTURE_CONSOLE_MARKER",
+  "behavior": {
+    "forward": "Teleop enabled and port 0 button 1 held: setpoint_mps = -axis[1]",
+    "reverse": "Teleop enabled and port 0 button 2 held: setpoint_mps = -0.4; independent command sharing drive requirement",
+    "release": "Command cancellation/release or non-teleop disables setpoint; velocity decays toward zero",
+    "velocity": "WPILib LinearSystemSim, unit gain, 0.2 second time constant, fixed 0.02 second step",
+    "replay": "AK recorded DriverStation and velocity IO; software outputs rerun, no new physical response, no NT publisher or bridge"
+  }
+}

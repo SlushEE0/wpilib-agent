@@ -1,0 +1,14 @@
+// WPILib Agent's fixed test-report destination. No project or request value
+// can select this path; the launcher owns the per-run directory and env var.
+def destination = System.getenv('WPILIB_AGENT_TEST_REPORTS')
+if (destination != null && !destination.isBlank()) {
+    def output = new File(destination)
+    allprojects { project ->
+        project.tasks.withType(Test).configureEach { task ->
+            def name = task.path.replace(':', '_')
+            task.reports.junitXml.outputLocation.set(new File(output, name + '-xml'))
+            task.reports.html.outputLocation.set(new File(output, name + '-html'))
+            task.outputs.upToDateWhen { false }
+        }
+    }
+}

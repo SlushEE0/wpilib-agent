@@ -1,0 +1,60 @@
+{
+  "protocol": 1,
+  "package": "frc.robot.simagent",
+  "source": "AgentSimBridge.java",
+  "reference_patch": "template-hooks.patch",
+  "installation": "Apply the reference patch only to an explicitly approved isolated template work copy. Copy AgentSimBridge.java to src/main/java/frc/robot/simagent/. The WPILib Agent never patches a user project automatically.",
+  "dependencies": {"GradleRIO": "2026.2.1", "AdvantageKit": "26.0.1", "Gson": "2.13.2", "Java": "17"},
+  "hooks": [
+    "Main calls validateLaunch before RobotBase.startRobot.",
+    "The startRobot supplier calls prepareRobot before constructing Robot.",
+    "The Robot constructor calls requireMode(mode.name()), then configureRobot(), before Telemetry.start.",
+    "After logger startup, guarded replay calls replayReady().",
+    "Guarded SIM calls open(this) in simulationInit, tick() first in robotPeriodic, close() before Logger.end in Robot.close."
+  ],
+  "transport": {
+    "encoding": "strict UTF-8 JSONL, maximum 16384 bytes excluding newline, no duplicate keys, maximum JSON nesting 16",
+    "connection": "one outbound JVM connection to parent 127.0.0.1 port; no reconnect",
+    "sequence": "commands start at 1 and increase contiguously",
+    "queues": "32 inbound and 32 outbound frames; overflow fails closed",
+    "hello": ["v", "session_id", "nonce", "pid", "runtime_mode"],
+    "hello_runtime_mode": "SIM",
+    "command": ["v", "seq", "kind", "payload"],
+    "empty_payload_kinds": ["heartbeat", "stop"],
+    "state_payload": ["mode", "enabled", "ports", "lease_ms", "event_ids"],
+    "ports": "six distinct ports 0..5, each {port,connected,axes:[12 numbers],buttons:[32 booleans],povs:[12 integers]}",
+    "lease_ms": "40..5000; expiry releases and disables without renewing from heartbeats",
+    "marker_payload": "{events:[up to 32 event objects with P4 event schema fields]}",
+    "ack": ["v", "seq", "kind", "status", "cycle_us", "observed"],
+    "ack_status": "ok",
+    "observed": ["state_seq", "mode", "enabled", "ports", "nt_proof"],
+    "state_ack": "following robot tick after application; observed is public DriverStation readback, not echoed request",
+    "stop": "neutralize, ACK next-cycle readback, preserve a complete final neutral logging cycle, then endCompetition",
+    "watchdog": "heartbeat loss or stalled tick after 1 second; neutralize/endCompetition on robot thread; JVM halt after another second if failure cleanup does not complete"
+  },
+  "nt_proof_topic": "/WPILibAgent/SessionProof",
+  "logger_output_keys": [
+    "WPILibAgent/CycleUs", "WPILibAgent/ObservedState", "WPILibAgent/Events",
+    "WPILibAgent/EventSequence", "WPILibAgent/LastEventKind",
+    "WPILibAgent/HID/<port>/Axes", "WPILibAgent/HID/<port>/Buttons",
+    "WPILibAgent/HID/<port>/POVs", "WPILibAgent/HID/<port>/Connected"
+  ],
+  "wpilog_note": "AdvantageKit 26.0.1 places recordOutput SIM keys beneath /RealOutputs/; NT4Publisher uses /AdvantageKit/RealOutputs/. ObservedState is compact JSON. Events is a string array of event JSON, with bridge_event_sequence and observed_in_robot_at_us stamped on robot thread.",
+  "reviewed_sources": [
+    "https://github.com/wpilibsuite/allwpilib/blob/v2026.2.1/wpilibj/src/main/java/edu/wpi/first/wpilibj/RobotBase.java",
+    "https://github.com/wpilibsuite/allwpilib/blob/v2026.2.1/wpilibj/src/main/java/edu/wpi/first/wpilibj/IterativeRobotBase.java",
+    "https://github.com/wpilibsuite/allwpilib/blob/v2026.2.1/wpilibj/src/main/java/edu/wpi/first/wpilibj/DriverStation.java",
+    "https://github.com/wpilibsuite/allwpilib/blob/v2026.2.1/wpilibj/src/main/java/edu/wpi/first/wpilibj/simulation/DriverStationSim.java",
+    "https://github.com/wpilibsuite/allwpilib/blob/v2026.2.1/ntcore/src/generated/main/java/edu/wpi/first/networktables/NetworkTableInstance.java",
+    "https://github.com/Mechanical-Advantage/AdvantageKit/blob/v26.0.1/akit/src/main/java/org/littletonrobotics/junction/Logger.java",
+    "https://github.com/Mechanical-Advantage/AdvantageKit/blob/v26.0.1/akit/src/main/java/org/littletonrobotics/junction/LoggedRobot.java"
+  ],
+  "source_findings": [
+    "RobotBase constructor starts default NT server; prior local mode prevents that server start in pinned native implementation.",
+    "NetworkTableInstance has startServer(persistFilename, listenAddress, port3, port4).",
+    "DriverStationSim.notifyNewData waits on an event before refreshData; bridge instead invokes only DriverStationDataJNI.notifyNewData and samples public DriverStation next loop.",
+    "IterativeRobotBase.loopFunc refreshes DriverStation before robotPeriodic.",
+    "LoggedRobot.endCompetition stops its notifier; its normal loop exit invokes Logger.end."
+  ],
+  "verification": "The synthetic fixture was compiled and run on macOS arm64 and Linux x64; authenticated readiness, virtual HID, neutral release, crash cleanup, WPILOG markers and replay were exercised. An isolated Team template copy ran on macOS arm64. These do not establish current Team approval, physical behavior, Windows support, independent teammate installation, or AdvantageScope human review."
+}
