@@ -1,0 +1,220 @@
+diff --git a/build.gradle b/build.gradle
+index 9c34ecd..e214c16 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -38,6 +38,7 @@ repositories { mavenCentral() }
+ dependencies {
+     annotationProcessor wpi.java.deps.wpilibAnnotations()
+     implementation wpi.java.deps.wpilib()
++    implementation 'com.google.code.gson:gson:2.13.2'
+     implementation wpi.java.vendor.java()
+     systemcoreDebug wpi.java.deps.wpilibJniDebug(wpi.platforms.systemcore)
+     systemcoreDebug wpi.java.vendor.jniDebug(wpi.platforms.systemcore)
+diff --git a/src/main/java/frc/robot/Main.java b/src/main/java/frc/robot/Main.java
+index cb035e7..eeaa1f3 100644
+--- a/src/main/java/frc/robot/Main.java
++++ b/src/main/java/frc/robot/Main.java
+@@ -4,12 +4,17 @@
+ 
+ package frc.robot;
+ 
++import frc.robot.simagent.AgentSimBridge;
+ import org.wpilib.framework.RobotBase;
+ 
+ public final class Main {
+   private Main() {}
+ 
+   public static void main(String... args) {
+-    RobotBase.startRobot(Robot::new);
++    AgentSimBridge.validateLaunch();
++    RobotBase.startRobot(() -> {
++      AgentSimBridge.prepareRobot();
++      return new Robot();
++    });
+   }
+ }
+diff --git a/src/main/java/frc/robot/Robot.java b/src/main/java/frc/robot/Robot.java
+index 11e39b9..e2c8356 100644
+--- a/src/main/java/frc/robot/Robot.java
++++ b/src/main/java/frc/robot/Robot.java
+@@ -9,6 +9,7 @@ import frc.robot.config.RuntimeConfig;
+ import frc.robot.subsystems.arm.Arm;
+ import frc.robot.subsystems.drive.Drive;
+ import frc.robot.subsystems.elevator.Elevator;
++import frc.robot.simagent.AgentSimBridge;
+ import frc.robot.subsystems.roller.Roller;
+ import frc.robot.subsystems.vision.Vision;
+ import frc.robot.telemetry.Telemetry;
+@@ -34,10 +35,14 @@ public final class Robot extends LoggedRobot {
+   private final RuntimeConfig.Mode mode;
+   private AutoChooser autos;
+   private ButtonBindings bindings;
++  private AgentSimBridge agentBridge;
+ 
+   public Robot() {
+     mode = RuntimeConfig.mode();
++    AgentSimBridge.requireMode(mode.name());
++    AgentSimBridge.configureRobot();
+     Telemetry.start(this, mode);
++    if (mode == RuntimeConfig.Mode.REPLAY) AgentSimBridge.replayReady();
+     drive = new Drive(mode);
+     roller = new Roller("Example", RobotHardware.ROLLER_ID, RobotHardware.ROLLER_ENABLED, mode);
+     feeder = new Roller("Feeder", RobotHardware.FEEDER_ID, RobotHardware.FEEDER_ENABLED, mode);
+@@ -53,8 +58,17 @@ public final class Robot extends LoggedRobot {
+       autos.register("Example straight (SIM ONLY)", Autos::exampleStraight);
+   }
+ 
++  @Override
++  public void startCompetition() {
++    try {
++      super.startCompetition();
++    } finally {
++      if ("sim".equals(AgentSimBridge.guardedMode())) close();
++    }
++  }
+   @Override
+   public void robotPeriodic() {
++    if (agentBridge != null) agentBridge.tick();
+     LoggedTracer.reset();
+     CommandScheduler.getInstance().run();
+     LoggedTracer.record("Scheduler");
+@@ -102,6 +116,8 @@ public final class Robot extends LoggedRobot {
+   public void simulationInit() {
+     if (mode == RuntimeConfig.Mode.SIM)
+       DriverStationSim.setAllianceStationId(AllianceStationID.BLUE_1);
++    if (mode == RuntimeConfig.Mode.SIM && "sim".equals(AgentSimBridge.guardedMode()))
++      agentBridge = AgentSimBridge.open(this);
+   }
+ 
+   public static Set<Subsystem> actuators() {
+@@ -121,6 +137,7 @@ public final class Robot extends LoggedRobot {
+ 
+   @Override
+   public void close() {
++    if (agentBridge != null) agentBridge.close();
+     CommandScheduler.getInstance().cancelAll();
+     stopAll();
+     if (vision != null) vision.close();
+diff --git a/src/main/java/frc/robot/telemetry/Telemetry.java b/src/main/java/frc/robot/telemetry/Telemetry.java
+index 8639bab..aefc618 100644
+--- a/src/main/java/frc/robot/telemetry/Telemetry.java
++++ b/src/main/java/frc/robot/telemetry/Telemetry.java
+@@ -4,16 +4,19 @@ import com.revrobotics.util.StatusLogger;
+ import frc.robot.BuildConstants;
+ import frc.robot.config.RobotHardware;
+ import frc.robot.config.RuntimeConfig;
++import frc.robot.simagent.AgentSimBridge;
+ import java.io.IOException;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import org.littletonrobotics.junction.LogFileUtil;
++import org.littletonrobotics.junction.LogTable;
+ import org.littletonrobotics.junction.LoggedPowerDistribution;
+ import org.littletonrobotics.junction.LoggedRobot;
+ import org.littletonrobotics.junction.Logger;
+ import org.littletonrobotics.junction.networktables.NT4Publisher;
+ import org.littletonrobotics.junction.wpilog.WPILOGReader;
+ import org.littletonrobotics.junction.wpilog.WPILOGWriter;
++import org.littletonrobotics.junction.wpilog.WPILOGWriter.AdvantageScopeOpenBehavior;
+ import org.wpilib.hardware.power.PowerDistribution.ModuleType;
+ 
+ /** Process-wide logger service; start it once before constructing hardware or commands. */
+@@ -55,21 +58,32 @@ public final class Telemetry {
+       }
+       case REPLAY -> {
+         robot.setUseTiming(false);
+-        String input = System.getProperty("replayLog", System.getenv("AKIT_LOG_PATH"));
+-        if (input == null || input.isBlank()) input = LogFileUtil.findReplayLog();
+-        if (!Files.isRegularFile(Path.of(input)))
++        boolean guarded = "replay".equals(AgentSimBridge.guardedMode());
++        String input =
++            guarded
++                ? System.getProperty("replayLog")
++                : System.getProperty("replayLog", System.getenv("AKIT_LOG_PATH"));
++        if (!guarded && (input == null || input.isBlank())) input = LogFileUtil.findReplayLog();
++        if (input == null || !Files.isRegularFile(Path.of(input)))
+           throw new IllegalArgumentException("Replay log not found: " + input);
+         String output =
+-            System.getProperty("replayOutput", LogFileUtil.addPathSuffix(input, "_replay"));
++            guarded
++                ? System.getProperty("replayOutput")
++                : System.getProperty("replayOutput", LogFileUtil.addPathSuffix(input, "_replay"));
++        if (output == null || output.isBlank())
++          throw new IllegalArgumentException("Replay output not provided");
+         if (Path.of(input)
+             .toAbsolutePath()
+             .normalize()
+             .equals(Path.of(output).toAbsolutePath().normalize()))
+           throw new IllegalArgumentException("Replay output may not overwrite its input");
+         createDirectory(Path.of(output).toAbsolutePath().getParent());
+-        Logger.setReplaySource(new WPILOGReader(input));
+-        Logger.addDataReceiver(new WPILOGWriter(output));
+-        Logger.addDataReceiver(new NT4Publisher());
++        Logger.setReplaySource(guarded ? new GuardedReader(input) : new WPILOGReader(input));
++        Logger.addDataReceiver(
++            guarded
++                ? new WPILOGWriter(output, AdvantageScopeOpenBehavior.NEVER)
++                : new WPILOGWriter(output));
++        if (!guarded) Logger.addDataReceiver(new NT4Publisher());
+       }
+     }
+     Logger.start();
+@@ -89,4 +103,26 @@ public final class Telemetry {
+       throw new IllegalStateException("Cannot create log directory " + path, ex);
+     }
+   }
++
++  /** Marks the observed end of a guarded replay input before AdvantageKit exits. */
++  private static final class GuardedReader extends WPILOGReader {
++    private boolean ended;
++
++    GuardedReader(String input) {
++      super(input);
++    }
++
++    @Override
++    public boolean updateTable(LogTable table) {
++      boolean continueReplay = super.updateTable(table);
++      if (!continueReplay) ended = true;
++      return continueReplay;
++    }
++
++    @Override
++    public void end() {
++      if (ended) System.out.println("WPILIB_AGENT_REPLAY_END");
++      super.end();
++    }
++  }
+ }
+diff --git a/src/test/java/frc/robot/testing/NavigationProcessMain.java b/src/test/java/frc/robot/testing/NavigationProcessMain.java
+index 2eff627..1e00df7 100644
+--- a/src/test/java/frc/robot/testing/NavigationProcessMain.java
++++ b/src/test/java/frc/robot/testing/NavigationProcessMain.java
+@@ -16,6 +16,7 @@ import org.wpilib.hardware.hal.HAL;
+ import org.wpilib.hardware.hal.RobotMode;
+ import org.wpilib.math.geometry.Pose2d;
+ import org.wpilib.math.geometry.Rotation2d;
++import org.wpilib.networktables.NetworkTableInstance;
+ import org.wpilib.simulation.DriverStationSim;
+ import org.wpilib.simulation.SimHooks;
+ 
+@@ -66,6 +67,7 @@ public final class NavigationProcessMain {
+ 
+   public static void main(String[] args) throws Exception {
+     if (!HAL.initialize()) throw new IllegalStateException("HAL initialization failed");
++    NetworkTableInstance.getDefault().startLocal();
+     if (args[0].equals("replay")) {
+       System.setProperty("replay", "true");
+       System.setProperty("replayLog", args[1]);
+diff --git a/src/test/java/frc/robot/testing/RobotProcessMain.java b/src/test/java/frc/robot/testing/RobotProcessMain.java
+index b77fdf3..0175868 100644
+--- a/src/test/java/frc/robot/testing/RobotProcessMain.java
++++ b/src/test/java/frc/robot/testing/RobotProcessMain.java
+@@ -19,6 +19,7 @@ import org.wpilib.simulation.SimHooks;
+ public final class RobotProcessMain {
+   public static void main(String[] args) throws Exception {
+     if (!HAL.initialize()) throw new IllegalStateException("HAL initialization failed");
++    NetworkTableInstance.getDefault().startLocal();
+     if (args[0].equals("replay")) {
+       System.setProperty("replay", "true");
+       System.setProperty("replayLog", args[1]);

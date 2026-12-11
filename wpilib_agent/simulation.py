@@ -10,8 +10,10 @@ import time
 from uuid import uuid4
 import socket
 
-from .desktop import prepare
+from . import native
+from .desktop import check_runtime, desktop_profile, prepare
 from .jobs import spawn_process
+from .project import inspect_project
 from .workspace import OperationError
 
 PROOF = "/WPILibAgent/SessionProof"
@@ -19,6 +21,36 @@ TIMESTAMP = "/AdvantageKit/Timestamp"
 MODES = {"disabled", "teleop", "autonomous", "test"}
 MAX_FRAME = 16384
 TERMINAL = {"STOPPED", "FAILED", "CANCELLED"}
+
+NT_LISTEN_PORTS = {
+    "2026.2.1": (1735, 5810),
+    "2027.0.0-alpha-8": (5810,),
+}
+
+
+def _listen_ports(profile):
+    """Return only the loopback ports required by one trusted desktop profile."""
+    ports = NT_LISTEN_PORTS.get(profile.get("profile") if isinstance(profile, dict) else None)
+    if ports is None:
+        raise OperationError("RUNTIME_UNAVAILABLE", "Unsupported desktop runtime profile")
+    return ports
+
+
+def _require_profile_bindings(profile):
+    """The native reader must match the JVM generation the project profile launches."""
+    generation = {"2026.2.1": "2026", "2027.0.0-alpha-8": "2027"}.get(
+        profile.get("profile") if isinstance(profile, dict) else None)
+    if generation is None:
+        raise OperationError("RUNTIME_UNAVAILABLE", "Unsupported desktop runtime profile")
+    try:
+        installed = native.require_supported_bindings()
+    except OperationError:
+        raise
+    except ImportError as error:
+        raise OperationError("RUNTIME_UNAVAILABLE", "Install the pinned runtime extra") from error
+    if installed != generation:
+        raise OperationError("RUNTIME_UNAVAILABLE", "Native runtime does not match the desktop profile",
+                             installed_generation=installed, required_generation=generation)
 
 
 def neutral(port, connected=False):
@@ -49,6 +81,14 @@ def patched_port(old, *, axes=None, buttons=None, povs=None, connected=None):
         raise OperationError("INVALID_ARGUMENT", "Disconnect cannot carry input values")
     if connected is False:
         return neutral(old["port"])
+    limit = native.pov_limit()
+    for key in (povs or {}):
+        try:
+            index = int(key)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if str(index) == key and index >= limit:
+            raise OperationError("INVALID_ARGUMENT", "POV index is unavailable for this runtime", index=key)
     result = {**old, "connected": True, "axes": list(old["axes"]), "buttons": list(old["buttons"]), "povs": list(old["povs"])}
     _patch(result["axes"], axes, check=lambda x: type(x) in (int, float) and math.isfinite(x) and -1 <= x <= 1)
     _patch(result["buttons"], buttons, first=1, check=lambda x: type(x) is bool)
@@ -261,12 +301,21 @@ class Simulator:
 
     async def _startup(self, session, root):
         try:
+            report = await asyncio.to_thread(inspect_project, root)
+            profile = desktop_profile(report)
+            # Validate the installed bindings against this exact selection before
+            # probing its ports or handing the profile to preparation.
+            _require_profile_bindings(profile)
+            check_runtime(profile)
+            listen_ports = _listen_ports(profile)
             try:
-                import ntcore
-                import wpiutil.log  # noqa: F401
+                nt = native.ntcore()
+                native.wpilog()  # the exact generation must be usable before launch
+            except OperationError:
+                raise
             except ImportError as error:
-                raise OperationError("RUNTIME_UNAVAILABLE", "Install the runtime extra") from error
-            for listen_port in (1735, 5810):
+                raise OperationError("RUNTIME_UNAVAILABLE", "Install the pinned runtime extra") from error
+            for listen_port in listen_ports:
                 with socket.socket() as check:
                     if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                         check.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -276,7 +325,7 @@ class Simulator:
                         check.bind(("127.0.0.1", listen_port))
                     except OSError as error:
                         raise OperationError("NT4_CONNECTION", "Owned simulator port is unavailable", port=listen_port) from error
-            java, entry, env = await prepare(root, session.run)
+            java, entry, env = await prepare(root, session.run, report=report, profile=profile)
             session.state = "STARTING"
             proof = asyncio.get_running_loop().create_future()
             nonce = secrets.token_hex(32)
@@ -324,11 +373,11 @@ class Simulator:
                     if wait_process in done:
                         raise OperationError("SIM_CRASHED", "Simulator exited before authenticated hello", process=await wait_process)
                     session.listener.close()
-                    instance = session.nt = ntcore.NetworkTableInstance.create()
-                    instance.setServer("127.0.0.1", 5810)
-                    instance.startClient4("wpilib-agent-" + session.id)
-                    nt_proof = instance.getStringTopic(PROOF).subscribe("")
-                    session.nt_timestamp = instance.getIntegerTopic(TIMESTAMP).subscribe(0)
+                    instance = session.nt = nt.create_instance()
+                    nt.set_server(instance, "127.0.0.1", 5810)
+                    nt.start_client(instance, "wpilib-agent-" + session.id)
+                    nt_proof = nt.subscribe(nt.get_string_topic(instance, PROOF), "")
+                    session.nt_timestamp = nt.subscribe(nt.get_integer_topic(instance, TIMESTAMP), 0)
                     try:
                         initial = None
                         while True:
@@ -336,7 +385,7 @@ class Simulator:
                                 raise OperationError("SIM_CRASHED", "Simulator exited before telemetry readiness", process=await wait_process)
                             ack = await session.exchange("heartbeat", {})
                             nonce_proof = ack["observed"].get("nt_proof")
-                            if nonce_proof and nt_proof.get() == nonce_proof and instance.isConnected():
+                            if nonce_proof and nt_proof.get() == nonce_proof and nt.is_connected(instance):
                                 cycle = session.nt_timestamp.get()
                                 if initial is not None and cycle > initial > 0:
                                     break
@@ -357,7 +406,7 @@ class Simulator:
             if isinstance(error, TimeoutError):
                 error = OperationError("SIM_NOT_READY", "Timed out proving simulator readiness",
                                        bridge_authenticated=session.writer is not None, rejected=rejected,
-                                       nt_connected=bool(session.nt and session.nt.isConnected()))
+                                       nt_connected=bool(session.nt and native.ntcore().is_connected(session.nt)))
             session.error = {"code": getattr(error, "code", "HALSIM_INIT"), "message": str(error),
                              "details": getattr(error, "details", {})}
             await self._finish(session, "FAILED")
@@ -376,7 +425,7 @@ class Simulator:
                     now = time.monotonic()
                     if now - session.started > 1800:
                         raise OperationError("SIM_STALL", "Simulator session lease expired")
-                    if not session.nt.isConnected():
+                    if not native.ntcore().is_connected(session.nt):
                         raise OperationError("NT4_CONNECTION", "Owned simulator telemetry disconnected")
                     window = session.experiment_until
                     if session.experiment_reserved and window is not None and math.isfinite(window) and now < window:
@@ -522,9 +571,9 @@ class Simulator:
             if session.nt is not None:
                 instance, session.nt = session.nt, None
                 try:
-                    from ntcore import NetworkTableInstance
+                    nt = native.ntcore()
                 except Exception as error:
-                    NetworkTableInstance = None
+                    nt = None
                     final = "FAILED"
                     session.error = session.error or {
                         "code": "NT4_CONNECTION", "message": str(error) or "NetworkTables client unavailable for teardown"}
@@ -537,15 +586,15 @@ class Simulator:
                         "code": "NT4_CONNECTION", "message": str(error) or "Timestamp subscription close failed"}
                 finally:
                     session.nt_timestamp = None
-                try:
-                    instance.stopClient()
-                except Exception as error:
-                    final = "FAILED"
-                    session.error = session.error or {
-                        "code": "NT4_CONNECTION", "message": str(error) or "NetworkTables client stop failed"}
-                if NetworkTableInstance is not None:
+                if nt is not None:
                     try:
-                        NetworkTableInstance.destroy(instance)
+                        nt.stop_client(instance)
+                    except Exception as error:
+                        final = "FAILED"
+                        session.error = session.error or {
+                            "code": "NT4_CONNECTION", "message": str(error) or "NetworkTables client stop failed"}
+                    try:
+                        nt.destroy_instance(instance)
                     except Exception as error:
                         final = "FAILED"
                         session.error = session.error or {
@@ -576,10 +625,9 @@ class Simulator:
                         session.run.register(path.name, media_type="text/plain")
                 logs = list(session.run.path.glob("*.wpilog"))
                 if len(logs) == 1:
-                    from wpiutil.log import DataLogReader
-
-                    log = DataLogReader(str(logs[0]))
-                    if log.isValid():
+                    adapter = native.wpilog()
+                    log = adapter.open(logs[0])
+                    if adapter.is_valid(log):
                         session.run.register(logs[0].name, media_type="application/x-wpilog")
                         session.log_path = str(logs[0])
                         session.released_confirmed = observed_release and await asyncio.to_thread(_logged_release, log)
@@ -604,14 +652,15 @@ class Simulator:
 
 
 def _logged_release(log):
+    adapter = native.wpilog()
     selected = None
     observed = None
-    for record in log:
-        if record.isStart():
-            start = record.getStartData()
+    for record in adapter.records(log):
+        if adapter.is_start(record):
+            start = adapter.get_start_data(record)
             if start.name.endswith("/WPILibAgent/ObservedState"):
                 selected = start.entry
-        elif not record.isControl() and selected is not None and record.getEntry() == selected:
-            observed = json.loads(record.getString())
+        elif not adapter.is_control(record) and selected is not None and adapter.get_entry(record) == selected:
+            observed = json.loads(adapter.get_string(record))
     return bool(observed and not observed["enabled"] and len(observed["ports"]) == 6 and all(
         p == neutral(p["port"], p["connected"]) for p in observed["ports"]))

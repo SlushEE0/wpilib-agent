@@ -62,6 +62,30 @@ def _source_fingerprint(root):
     return digest.hexdigest()
 
 
+from wpilib_agent.gradle_jobs import _registered
+
+
+class RegisteredArtifactPaginationTests(unittest.TestCase):
+    def test_requested_artifacts_are_found_after_first_page(self):
+        wanted = {"path": "test-results.json", "media_type": "application/json"}
+        class Store:
+            def __init__(self):
+                self.calls = []
+
+            def list(self, run_id, offset, limit):
+                self.calls.append((offset, limit))
+                entries = [{"path": f"reports/{index}.xml"} for index in range(200)]
+                if offset == 0:
+                    return {"artifacts": entries, "next_offset": 200}
+                return {"artifacts": [wanted], "next_offset": None}
+
+        store = Store()
+        run = type("Run", (), {"run_id": "run-id", "store": store})()
+
+        self.assertEqual(_registered(run, "test-results.json"), [wanted])
+        self.assertEqual(store.calls, [(0, 200), (200, 200)])
+
+
 @unittest.skipUnless(os.environ.get('WPILIB_AGENT_NATIVE_TESTS') == '1', 'explicit native test')
 class GradleReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_deliberately_failing_named_assertion_is_retained(self):

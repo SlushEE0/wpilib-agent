@@ -4,8 +4,31 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from wpilib_agent.simulation import Session, Simulator, neutral, patched_port
+from wpilib_agent.simulation import Session, Simulator, _listen_ports, _require_profile_bindings, neutral, patched_port
 from wpilib_agent.workspace import OperationError
+
+
+
+class ListenPortTests(unittest.TestCase):
+    def test_only_profile_ports_are_probed(self):
+        self.assertEqual(_listen_ports({"profile": "2026.2.1"}), (1735, 5810))
+        self.assertEqual(_listen_ports({"profile": "2027.0.0-alpha-8"}), (5810,))
+
+    def test_unrecognized_profile_fails_closed(self):
+        for profile in ({}, {"profile": "2028.0.0-alpha-1"}, None):
+            with self.assertRaises(OperationError) as error:
+                _listen_ports(profile)
+            self.assertEqual(error.exception.code, "RUNTIME_UNAVAILABLE")
+
+    @patch("wpilib_agent.simulation.native.require_supported_bindings", return_value="2027")
+    def test_2026_profile_rejects_2027_bindings(self, _):
+        with self.assertRaises(OperationError) as error:
+            _require_profile_bindings({"profile": "2026.2.1"})
+        self.assertEqual(error.exception.code, "RUNTIME_UNAVAILABLE")
+
+    @patch("wpilib_agent.simulation.native.require_supported_bindings", return_value="2027")
+    def test_matching_generation_is_accepted(self, _):
+        _require_profile_bindings({"profile": "2027.0.0-alpha-8"})
 
 
 class SimulationSafetyTests(unittest.IsolatedAsyncioTestCase):
@@ -97,7 +120,7 @@ class SimulationSafetyTests(unittest.IsolatedAsyncioTestCase):
         class Instance:
             stopped = False
 
-            def stopClient(self):
+            def stop_client(self):
                 self.stopped = True
                 raise OSError("client stop failed")
 
@@ -107,21 +130,32 @@ class SimulationSafetyTests(unittest.IsolatedAsyncioTestCase):
             def close(self):
                 self.closed = True
 
+        class NativeNT:
+            def __init__(self, instance):
+                self.instance = instance
+
+            def stop_client(self, instance):
+                instance.stop_client()
+
+            def destroy_instance(self, instance):
+                self.instance.destroyed = True
+
         listener, process, instance, timestamp = Listener(), Process(), Instance(), Timestamp()
+        instance.destroyed = False
         session.listener = listener
         session.process = process
         session.nt = instance
         session.nt_timestamp = timestamp
-        ntcore = SimpleNamespace(NetworkTableInstance=SimpleNamespace(destroy=Mock()))
 
-        with patch.dict("sys.modules", {"ntcore": ntcore}):
+        with patch("wpilib_agent.simulation.native.ntcore", return_value=NativeNT(instance)):
             status = await simulator._finalize(session, "CANCELLED", None)
 
         self.assertTrue(instance.stopped)
+        self.assertTrue(instance.destroyed)
         self.assertTrue(timestamp.closed)
-        ntcore.NetworkTableInstance.destroy.assert_called_once_with(instance)
         self.assertTrue(process.closed)
         self.assertEqual(status["state"], "FAILED")
+
 
     async def test_stopped_requires_natural_zero_exit(self):
         simulator, session, _, _ = self.make_simulator()

@@ -38,8 +38,10 @@ async def main():
                     elif method == "capture":
                         root = Path(args.pop("root"))
                         data = Path(args.pop("data_dir"))
+                        async def capture_stopped(detail):
+                            await send(writer, {"capture_stopped": detail})
                         with ArtifactStore(root, data_dir=data) as store, store.create(kind="nt_capture") as run:
-                            result = await observer.capture(run, **args)
+                            result = await observer.capture(run, on_stop=capture_stopped, **args)
                             result["run_id"] = run.run_id
                     else:
                         raise OperationError("INVALID_ARGUMENT", "Unknown NT worker operation")

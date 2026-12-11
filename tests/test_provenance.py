@@ -1,8 +1,11 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
 from wpilib_agent import provenance
-
+from wpilib_agent.artifacts import ArtifactStore
 
 class ProvenanceTests(unittest.TestCase):
     def test_command_redacts_and_bounds_arguments(self):
@@ -20,9 +23,27 @@ class ProvenanceTests(unittest.TestCase):
     def test_stage_uses_supplied_start_time(self):
         run = mock.Mock()
         run._manifest = {"metadata": {}}
+        run.file.return_value = Path("/tmp/provenance-test.json")
+        run.write.return_value = {"path": "provenance/test.json", "size_bytes": 2}
         entry = provenance.stage(run, "x", {}, started_ns=1, started_at="before")
         self.assertEqual(entry["started_at"], "before")
         self.assertGreaterEqual(entry["duration_ns"], 0)
+
+    def test_stage_retains_detail_as_artifact_and_manifest_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            with ArtifactStore(project, data_dir=root / "data") as store:
+                with store.create() as run:
+                    snapshot = {"schema_version": 1, "workspace": str(project)}
+                    entry = provenance.stage(run, "launch", snapshot, started_ns=1, started_at="before")
+                    reference = run._manifest["metadata"]["stages"][0]["provenance"]
+                    self.assertEqual(entry["provenance"], snapshot)
+                    self.assertEqual(reference["sha256"], provenance.hashlib.sha256(
+                        json.dumps(entry, separators=(",", ":")).encode()).hexdigest())
+                    detail = json.loads((run.path / reference["path"]).read_text())
+                    self.assertEqual(detail, entry)
 
 
 if __name__ == "__main__":

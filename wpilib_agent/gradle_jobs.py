@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from .desktop import gradle, prepare, tracked, workspace_lock
+from .desktop import build_environment, gradle, prepare, tracked, workspace_lock
 from .logs import validate_log
 from .workspace import OperationError
 
@@ -78,7 +78,7 @@ async def _execute(kind, root, run, argument):
 async def _build(root, run, *, target):
     run.update(kind="build", target=target, workspace=str(root))
     async with workspace_lock(root, run.store.directory):
-        result = await gradle(root, target, run)
+        result = await gradle(root, target, run, env=build_environment(root))
     passed = result.get("returncode") == 0 and result["cleanup"]["verified"] and not result["timed_out"]
     return {"ok": passed, "target": target, "run_id": run.run_id, "returncode": result["returncode"],
             "timed_out": result["timed_out"], "cleanup": result["cleanup"],
@@ -101,7 +101,7 @@ async def _test(root, run, *, suite):
     init.write_bytes(REPORT_INIT.read_bytes())
     run.update(kind="test", suite=suite, workspace=str(root))
     async with workspace_lock(root, run.store.directory):
-        result = await gradle(root, suite, run, options=("--init-script", str(init)), env=env)
+        result = await gradle(root, suite, run, options=("--init-script", str(init)), env=build_environment(root, env))
     paths = _reports(run.path / "reports")
     parsed = await asyncio.to_thread(_parse_reports, paths, run)
     passed = (result.get("returncode") == 0 and result["cleanup"]["verified"] and not result["timed_out"]
@@ -117,7 +117,8 @@ async def _test(root, run, *, suite):
 
 async def _replay(root, run, *, input_path):
     source = _input(root, run, input_path)
-    before = await asyncio.to_thread(_digest, source)
+    source_log = await asyncio.to_thread(validate_log, source)
+    before = source_log["sha256"]
     java, entry, env = await prepare(root, run)
     output = run.file("replay.wpilog")
     run.update(kind="replay", workspace=str(root), input_path=str(source), input_sha256=before)
@@ -160,7 +161,14 @@ def _digest(path):
 
 def _registered(run, *names):
     wanted = set(names)
-    return [entry for entry in run.store.list(run.run_id, 0, 200)["artifacts"] if entry["path"] in wanted]
+    found = []
+    offset = 0
+    while True:
+        page = run.store.list(run.run_id, offset, 200)
+        found.extend(entry for entry in page["artifacts"] if entry["path"] in wanted)
+        offset = page["next_offset"]
+        if offset is None:
+            return found
 
 
 def _reports(parent):

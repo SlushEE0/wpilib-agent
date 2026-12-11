@@ -275,6 +275,12 @@ def _exception_result(error):
                    exception_type=type(error).__name__, exception_message=str(error))
 
 
+def _validation_fields(error):
+    """Convert Pydantic validation errors into JSON-safe path/message pairs."""
+    return [{"path": list(item["loc"]), "message": item["msg"]}
+            for item in error.errors(include_input=False, include_context=False)[:20]]
+
+
 def _failure_exit_code(result):
     return 2 if result.get("error", {}).get("code") == "INVALID_ARGUMENT" else 1
 
@@ -431,7 +437,7 @@ async def _standalone_experiment(args):
         try:
             Scenario.model_validate(payload)
         except ValidationError as error:
-            return failure("INVALID_ARGUMENT", "Invalid experiment scenario", fields=error.errors(include_input=False))
+            return failure("INVALID_ARGUMENT", "Invalid experiment scenario", fields=_validation_fields(error))
         started = await service.invoke("sim_start", {})
         if not started["ok"]:
             return started

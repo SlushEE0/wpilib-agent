@@ -90,6 +90,8 @@ class FakeObserver:
         self.close_error = close_error
         self.capture_timeout = capture_timeout
         self.requests = []
+        self.capture_stopped = asyncio.Event()
+        self.capture_stop_reason = None
 
     async def request(self, method, **args):
         self.requests.append(method)
@@ -116,6 +118,7 @@ class FakeRun:
         self.path.mkdir(parents=True)
         self.store = type("Store", (), {"root": root, "runs_dir": root, "directory": root})()
         self.written = []
+        self.fail_write = None
         self.finished = None
 
     def update(self, **metadata):
@@ -123,6 +126,8 @@ class FakeRun:
 
     def write(self, relative, content, *, media_type="application/octet-stream"):
         self.written.append(relative)
+        if relative == self.fail_write:
+            raise OperationError("QUOTA_EXCEEDED", "evidence quota exhausted")
         self.path.joinpath(relative).write_bytes(content if isinstance(content, bytes) else content.encode())
         return {"path": relative}
 
@@ -145,7 +150,41 @@ def scenario(duration_s=1.0, inputs=None):
                                      "observe": ["/AdvantageKit/Timestamp"], "assertions": []})
 
 
+class ScheduleValidationTests(unittest.TestCase):
+    def _scenario(self, inputs, duration_s=1.0):
+        return Scenario.model_validate({"name": "schedule", "duration_s": duration_s, "inputs": inputs,
+                                        "observe": ["/AdvantageKit/Timestamp"], "assertions": []})
+
+    def test_descending_offsets_are_rejected(self):
+        with self.assertRaises(ValueError) as error:
+            self._scenario([{"at_s": .6, "kind": "mode", "mode": "teleop", "enabled": True},
+                            {"at_s": .05, "kind": "mode", "mode": "disabled", "enabled": False}])
+        self.assertIn("ordered", str(error.exception))
+
+    def test_input_at_or_after_end_is_rejected(self):
+        for at_s in (1.0, 1.5):
+            with self.assertRaises(ValueError) as error:
+                self._scenario([{"at_s": at_s, "kind": "mode", "mode": "teleop", "enabled": True}])
+            self.assertIn("strictly before experiment end", str(error.exception))
+
+
 class ExperimentSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_result_evidence_failure_fails_run_and_preserves_reason(self):
+        simulator, session, run = self._prepare()
+        run.fail_write = "experiment-result.json"
+        result = {"outcome": "passed", "confidence": "full"}
+
+        await experiments._teardown(simulator, session, run, result, [], None, None)
+
+        self.assertEqual(result["outcome"], "error", result)
+        self.assertEqual(result["confidence"], "limited", result)
+        self.assertEqual(result["diagnostic_summary"]["code"], "QUOTA_EXCEEDED", result)
+        self.assertTrue(any("Experiment result evidence was not written" in item["message"]
+                            for item in result["cleanup_errors"]), result)
+        self.assertEqual(run.finished["state"], "failed", run.finished)
+        self.assertTrue(run.finished["partial"], run.finished)
+        self.assertEqual(run.finished["error"]["code"], "QUOTA_EXCEEDED", run.finished)
+
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory()
         self.root = Path(self._directory.name)

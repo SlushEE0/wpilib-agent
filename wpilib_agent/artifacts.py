@@ -350,6 +350,7 @@ class Run:
         if (self._closed or self.store._owned.get(self.run_id) is not self
                 or self._lock.fd < 0 or not self._lock.held):
             raise OperationError("RUN_NOT_OWNED", "Run is not active in this host")
+
     def file(self, relative: str) -> Path:
         self._live()
         name = Path(relative)

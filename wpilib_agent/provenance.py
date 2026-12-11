@@ -181,9 +181,25 @@ def stage(run, name: str, provenance: dict, *, argv=None, started_ns: int | None
              "duration_ns": finished_ns - started_ns, "provenance": provenance, **extra}
     if argv is not None:
         entry["command"] = command(argv)
+
+    # Stage snapshots are detailed evidence, not manifest records. Store the
+    # complete stage once in the run and keep only content-addressed
+    # references in the manifest so repeated stages cannot exhaust its reserve.
+    data = json.dumps(entry, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    relative = f"provenance/stage-{digest}.json"
+    path = run.file(relative)
+    if not path.exists():
+        run.write(relative, data, media_type="application/json")
+    reference = {"path": relative, "sha256": digest, "size_bytes": len(data)}
+    manifest_entry = {"name": name, "started_at": started_at,
+                      "started_monotonic_ns": started_ns, "finished_at": entry["finished_at"],
+                      "finished_monotonic_ns": finished_ns, "duration_ns": entry["duration_ns"],
+                      "provenance": reference}
     metadata = dict(run._manifest.get("metadata", {}))
     stages = list(metadata.get("stages", []))
-    stages.append(entry)
+    stages.append(manifest_entry)
     run.update(stages=stages)
     return entry
 

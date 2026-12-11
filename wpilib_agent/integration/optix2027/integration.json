@@ -1,0 +1,71 @@
+{
+  "protocol": 1,
+  "package": "frc.robot.simagent",
+  "source": "AgentSimBridge.java",
+  "reference_patch": "template-hooks.patch",
+  "scenario": "forward-release.json",
+  "source_revision": "1e35c174c73c8fb71595c1b8a2e82b4883fb12e8",
+  "source_branch": "2026-revamp",
+  "installation": "Apply the reference patch only to an explicitly approved isolated template work copy pinned at the recorded source revision. Copy AgentSimBridge.java to src/main/java/frc/robot/simagent/. The WPILib Agent never patches a user project automatically.",
+  "dependencies": {"GradleRIO": "2027.0.0-alpha-8", "AdvantageKit": "27.0.0-alpha-7", "Gson": "2.13.2", "Java": "25"},
+  "hooks": [
+    "Main calls validateLaunch before RobotBase.startRobot.",
+    "The startRobot supplier calls prepareRobot before constructing Robot.",
+    "The Robot constructor calls requireMode(mode.name()), then configureRobot(), before Telemetry.start.",
+    "After logger startup, guarded replay calls replayReady().",
+    "Guarded SIM calls open(this) in simulationInit, tick() first in robotPeriodic, close() before robot teardown.",
+    "Guarded replay wraps the pinned WPILOGReader, suppresses NT4Publisher, and prints WPILIB_AGENT_REPLAY_END only after observed EOF."
+  ],
+  "transport": {
+    "encoding": "strict UTF-8 JSONL, maximum 16384 bytes excluding newline, no duplicate keys, maximum JSON nesting 16",
+    "connection": "one outbound JVM connection to parent 127.0.0.1 port; no reconnect",
+    "sequence": "commands start at 1 and increase contiguously",
+    "queues": "32 inbound and 32 outbound frames; overflow fails closed",
+    "hello": ["v", "session_id", "nonce", "pid", "runtime_mode"],
+    "hello_runtime_mode": "SIM",
+    "command": ["v", "seq", "kind", "payload"],
+    "empty_payload_kinds": ["heartbeat", "stop"],
+    "state_payload": ["mode", "enabled", "ports", "lease_ms", "event_ids"],
+    "ports": "six distinct ports 0..5, each {port,connected,axes:[12 numbers],buttons:[32 booleans],povs:[12 integers]}",
+    "lease_ms": "40..5000; expiry releases and disables without renewing from heartbeats",
+    "marker_payload": "{events:[up to 32 event objects with P4 event schema fields]}",
+    "ack": ["v", "seq", "kind", "status", "cycle_us", "observed"],
+    "ack_status": "ok",
+    "observed": ["state_seq", "mode", "enabled", "ports", "nt_proof"],
+    "state_ack": "following robot tick after application; observed is public DriverStation readback, not echoed request",
+    "stop": "neutralize, ACK next-cycle readback, preserve a complete final neutral logging cycle, then endCompetition",
+    "watchdog": "heartbeat loss or stalled tick after 1 second; neutralize/endCompetition on robot thread; JVM halt after another second if failure cleanup does not complete"
+  },
+  "nt_proof_topic": "/WPILibAgent/SessionProof",
+  "nt_server": {"listen_address": "127.0.0.1", "port": 5810, "mdns": "", "replay": "local-only"},
+  "logger_output_keys": [
+    "WPILibAgent/ObservedState", "WPILibAgent/Events",
+    "WPILibAgent/EventSequence", "WPILibAgent/LastEventKind",
+    "WPILibAgent/HID/<port>/Axes", "WPILibAgent/HID/<port>/Buttons",
+    "WPILibAgent/HID/<port>/POVs", "WPILibAgent/HID/<port>/Connected"
+  ],
+  "drive_contract": {
+    "requested_topic": "/AdvantageKit/RealOutputs/Drive/RequestedSpeeds",
+    "measured_topic": "/AdvantageKit/RealOutputs/Drive/MeasuredSpeeds",
+    "struct": "struct:ChassisVelocities",
+    "schema": "double vx;double vy;double omega",
+    "size_bytes": 24,
+    "scenario": "forward-release.json"
+  },
+  "reviewed_sources": [
+    "https://github.com/wpilibsuite/allwpilib/blob/v2027.0.0-alpha-8/wpilibj/src/main/java/org/wpilib/framework/RobotBase.java",
+    "https://github.com/wpilibsuite/allwpilib/blob/v2027.0.0-alpha-8/wpilibj/src/main/java/org/wpilib/driverstation/DriverStation.java",
+    "https://github.com/wpilibsuite/allwpilib/blob/v2027.0.0-alpha-8/wpilibj/src/main/java/org/wpilib/simulation/DriverStationSim.java",
+    "https://github.com/wpilibsuite/allwpilib/blob/v2027.0.0-alpha-8/ntcore/src/generated/main/java/org/wpilib/networktables/NetworkTableInstance.java",
+    "https://github.com/Mechanical-Advantage/AdvantageKit/blob/v27.0.0-alpha-7/akit/src/main/java/org/littletonrobotics/junction/Logger.java",
+    "https://github.com/Mechanical-Advantage/AdvantageKit/blob/v27.0.0-alpha-7/akit/src/main/java/org/littletonrobotics/junction/wpilog/WPILOGReader.java"
+  ],
+  "source_findings": [
+    "RobotBase constructor starts the default NetworkTables server; the guarded startRobot supplier starts local-only NT first so the RobotBase wildcard server never starts.",
+    "Guarded SIM replaces local-only mode with an explicit loopback server on port 5810 without mDNS; guarded replay stays local-only.",
+    "Alpha 8 native HID button indexes are zero-based, so public wire button N maps to native index N-1.",
+    "Alpha 8 accepts eight native POVs; protocol POV slots 8..11 remain neutral and are never passed to HAL.",
+    "The pinned AdvantageKit logger calls replaySource.end() after observing a false updateTable result and then exits the replay JVM."
+  ],
+  "verification": "The packaged patch applies exactly to source revision 1e35c174c73c8fb71595c1b8a2e82b4883fb12e8 with git apply --check. Java compilation and native execution are the acceptance gate performed by the owner verification workflow."
+}

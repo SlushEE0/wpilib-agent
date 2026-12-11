@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import re
 import socket
 import sqlite3
 import subprocess
@@ -247,19 +248,44 @@ def doctor(workspace: Path | None, cache: Path, allow_execution: bool) -> dict:
     except sqlite3.Error:
         fts = False
         fixes.append("Install Python with SQLite FTS5 support.")
+    profile = inspect_project(workspace) if workspace else None
+    desktop = None
+    desktop_error = None
+    if profile is not None:
+        from .desktop import desktop_profile
+
+        try:
+            desktop = desktop_profile(profile)
+        except OperationError as error:
+            desktop_error = {"code": error.code, "message": str(error)}
     java_home = os.environ.get("JAVA_HOME")
     java = str(Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")) if java_home else shutil.which("java")
     java_version = None
+    java_error = None
     if java and Path(java).is_absolute():
         try:
             env = {k: v for k, v in os.environ.items() if k not in {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"}}
             probe = subprocess.run([java, "-version"], env=env, capture_output=True, timeout=3, check=False)
             if probe.returncode == 0:
                 java_version = (probe.stderr or probe.stdout).decode(errors="replace").splitlines()[0][:200]
+            else:
+                java_error = "Configured java -version returned a nonzero exit status."
         except (OSError, subprocess.TimeoutExpired, IndexError):
-            pass
-    if java_version is None or '"17.' not in java_version:
-        fixes.append("Set JAVA_HOME to a desktop JDK 17 installation.")
+            java_error = "Configured java -version could not be run."
+    else:
+        java_error = "Set JAVA_HOME to an absolute desktop JDK installation."
+    detected_major = None
+    if java_version:
+        match = re.search(r'\bversion "(\d+)', java_version)
+        detected_major = int(match.group(1)) if match else None
+    if desktop is not None:
+        required_major = desktop["java_major"]
+        if detected_major != required_major:
+            fixes.append("Set JAVA_HOME to the JDK %d required by the selected desktop profile." % required_major)
+    elif detected_major not in {17, 25}:
+        fixes.append("Set JAVA_HOME to the JDK required by a supported desktop profile (17 or 25).")
+    if java_error:
+        fixes.append(java_error)
     packages = {}
     for distribution in ("mcp", "pyntcore", "robotpy-wpiutil", "robotpy-wpimath"):
         try:
@@ -267,19 +293,29 @@ def doctor(workspace: Path | None, cache: Path, allow_execution: bool) -> dict:
         except importlib.metadata.PackageNotFoundError:
             packages[distribution] = None
     if not packages["pyntcore"]:
-        fixes.append("Install the runtime extra for native telemetry and WPILOG support.")
+        fixes.append("Install a supported runtime extra for native telemetry and WPILOG support.")
     native = _probe_native_imports()
     if packages["pyntcore"] and any(item["status"] == "failed" for item in native):
         failed = ", ".join(item["name"] for item in native if item["status"] == "failed")
-        fixes.append(f"Repair native runtime imports ({failed}); reinstall the [runtime] extra.")
-    profile = inspect_project(workspace) if workspace else None
+        fixes.append(f"Repair native runtime imports ({failed}); reinstall the selected runtime extra.")
+    bindings = None
+    try:
+        from . import native as native_bindings
+
+        bindings = native_bindings.binding_metadata()
+    except (ImportError, AttributeError):
+        bindings = None
     return {
         "version": __version__, "python": sys.version.split()[0], "platform": platform.platform(),
         "sqlite": sqlite3.sqlite_version, "fts5": fts, "cache": str(cache),
-        "java_version": java_version, "packages": packages, "project_execution": allow_execution,
+        "java_version": java_version, "java_major": detected_major, "packages": packages,
+        "project_execution": allow_execution,
         "ports_available": {str(port): _port_available(port) for port in (1735, 5810)},
         "vendor_jni": "declared only; native dependency resolution not verified",
         "native": native, "native_status": "not_verified", "replay_status": "not_verified",
+        "native_bindings": bindings,
+        "desktop_profile": desktop,
+        "desktop_profile_error": desktop_error,
         "workspace": str(workspace) if workspace else None,
         "declarations": {key: profile[key] for key in ("gradlerio", "java", "wrappers", "vendors")} if profile else None,
         "recommended_fixes": fixes,

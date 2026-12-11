@@ -1,0 +1,22 @@
+{
+  "name": "Forward and release",
+  "duration_s": 5.0,
+  "inputs": [
+    {"at_s": 0.0, "kind": "mode", "mode": "disabled", "enabled": false},
+    {"at_s": 0.5, "kind": "mode", "mode": "teleop", "enabled": true},
+    {"at_s": 1.0, "kind": "hid", "port": 0, "axes": {"1": -0.6}},
+    {"at_s": 3.0, "kind": "release", "port": 0},
+    {"at_s": 4.5, "kind": "mode", "mode": "disabled", "enabled": false}
+  ],
+  "observe": [
+    "/AdvantageKit/RealOutputs/Drive/RequestedSpeeds",
+    "/AdvantageKit/RealOutputs/Drive/MeasuredSpeeds"
+  ],
+  "assertions": [
+    {"name": "no motion before enable", "type": "range", "topic": "/AdvantageKit/RealOutputs/Drive/RequestedSpeeds", "field": "vx", "window_s": [0.1, 0.4], "min": -0.05, "max": 0.05, "unit": "m/s"},
+    {"name": "forward request", "type": "range", "topic": "/AdvantageKit/RealOutputs/Drive/RequestedSpeeds", "field": "vx", "window_s": [1.5, 2.8], "min": 0.1, "max": 3.0, "unit": "m/s"},
+    {"name": "forward response", "type": "range", "topic": "/AdvantageKit/RealOutputs/Drive/MeasuredSpeeds", "field": "vx", "window_s": [1.5, 2.8], "min": 0.1, "max": 3.0, "unit": "m/s"},
+    {"name": "released request", "type": "range", "topic": "/AdvantageKit/RealOutputs/Drive/RequestedSpeeds", "field": "vx", "window_s": [3.5, 4.4], "min": -0.05, "max": 0.05, "unit": "m/s"},
+    {"name": "neutral input after release", "type": "input_zero_after", "port": 0, "window_s": [3.5, 4.4], "unit": "unitless"}
+  ]
+}

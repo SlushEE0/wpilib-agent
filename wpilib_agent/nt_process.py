@@ -24,6 +24,8 @@ class ObserverProcess:
         self._on_dead = on_dead
         self._dead_notified = False
         self._aborted = False
+        self.capture_stopped = asyncio.Event()
+        self.capture_stop_reason = None
         base = Path(self._temp.name)
         nonce = secrets.token_hex(32)
         accepted = asyncio.get_running_loop().create_future()
@@ -97,22 +99,30 @@ class ObserverProcess:
                 await self._on_dead()
 
     async def _response(self):
-        line = await self._reader.readline()
-        if not line:
-            await self._notify_dead()
-            raise OperationError("NT_DISCONNECTED", "NT observation worker exited; capture may be partial")
-        message = json.loads(line)
-        if "error" in message:
-            error = message["error"]
-            raise OperationError(error["code"], error["message"], **error["details"])
-        if set(message) != {"result"} or not isinstance(message["result"], dict):
-            raise ValueError("Invalid NT worker response")
-        return message["result"]
+        while True:
+            line = await self._reader.readline()
+            if not line:
+                await self._notify_dead()
+                raise OperationError("NT_DISCONNECTED", "NT observation worker exited; capture may be partial")
+            message = json.loads(line)
+            if set(message) == {"capture_stopped"} and isinstance(message["capture_stopped"], dict):
+                self.capture_stop_reason = message["capture_stopped"]
+                self.capture_stopped.set()
+                continue
+            if "error" in message:
+                error = message["error"]
+                raise OperationError(error["code"], error["message"], **error["details"])
+            if set(message) != {"result"} or not isinstance(message["result"], dict):
+                raise ValueError("Invalid NT worker response")
+            return message["result"]
 
     async def request(self, method, **args):
         async with self._lock:
             if self._writer is None or self._writer.is_closing():
                 raise OperationError("NT_DISCONNECTED", "NT observation worker is closed")
+            if method == "capture":
+                self.capture_stopped.clear()
+                self.capture_stop_reason = None
             try:
                 async with asyncio.timeout(125 if method == "capture" else 5):
                     self._writer.write(json.dumps({"method": method, "args": args}, allow_nan=False).encode() + b"\n")

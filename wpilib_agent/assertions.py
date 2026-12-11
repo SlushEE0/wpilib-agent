@@ -170,7 +170,14 @@ def _rows_for(rows, topic: str, selector, field_name):
         value = _select(row.get("value"), selector)
         if value is _MISSING:
             continue
-        selected.append({**row, "selected": value, "field": field_name})
+        if selector is None:
+            selected_unit = row.get("unit", _UNITLESS)
+        else:
+            selected_unit = _select(row.get("unit"), selector)
+            if selected_unit is _MISSING:
+                selected_unit = None
+        selected.append({**row, "selected": value, "field": field_name,
+                         "selected_unit": selected_unit})
     return selected
 
 
@@ -190,7 +197,12 @@ def _unit_mismatch(assertion, selected):
     """Return conflicting units, or None when comparison units are usable."""
     if assertion.unit is None:
         return None
-    units = {row.get("unit", _UNITLESS) for row in selected}
+    units = set()
+    for row in selected:
+        unit = row.get("selected_unit", _UNITLESS)
+        if isinstance(unit, (dict, list, set)):
+            return [repr(unit)]
+        units.add(unit)
     if len(units) > 1 or any(unit != assertion.unit for unit in units):
         return sorted(str(unit) for unit in units)
     return None
@@ -690,6 +702,4 @@ def evaluate(assertions, samples, *, missing=(), uncertain=(), ak_continuous=Fal
             "clock_uncertainty_s": clock_uncertainty_s,
             "possible_loss": bool(possible_loss),
             "upstream_loss_count": upstream_loss_count}
-
-
 __all__ = ["Assertion", "evaluate"]

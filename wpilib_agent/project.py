@@ -153,7 +153,7 @@ def _unwrap(tokens):
     return tokens
 
 
-def _fact(path, text, token, expression, kind):
+def _fact(path, text, token, expression, kind, plugin_id=None, *, applied=False):
     simple = _unwrap(expression)
     value = None
     if len(simple) == 1 and simple[0][0] in {"string", "number"}:
@@ -170,13 +170,57 @@ def _fact(path, text, token, expression, kind):
             value = match[1]
     if kind != "GradleRIO" and value is not None and not re.fullmatch(r"\d+(?:\.\d+)?", value):
         value = None
-    return {"kind": kind, "version": value, "confidence": "declared" if value is not None else "unknown",
+    fact = {"kind": kind, "version": value, "confidence": "declared" if value is not None else "unknown",
             "resolved": False, "expression": text[expression[0][3]:expression[-1][4]] if expression else "",
             "evidence": _evidence(path, text, token)}
+    if kind == "GradleRIO":
+        fact["plugin_id"] = plugin_id
+        fact["applied"] = bool(applied)
+    return fact
+
+
+def _plugin_blocks(tokens):
+    """Return token ranges belonging to top-level ``plugins { ... }`` blocks."""
+    blocks, depth = [], 0
+    for index, token in enumerate(tokens):
+        value = token[1]
+        if (token[0] == "identifier" and value == "plugins" and depth == 0 and index + 1 < len(tokens) and
+                tokens[index + 1][0] == "symbol" and tokens[index + 1][1] == "{"):
+            block_depth, end = 1, index + 2
+            while end < len(tokens) and block_depth:
+                if tokens[end][0] == "symbol" and tokens[end][1] == "{":
+                    block_depth += 1
+                elif tokens[end][0] == "symbol" and tokens[end][1] == "}":
+                    block_depth -= 1
+                end += 1
+            blocks.append((index + 2, end - 1))
+        if token[0] == "symbol" and value == "{":
+            depth += 1
+        elif token[0] == "symbol" and value == "}":
+            depth = max(0, depth - 1)
+    return blocks
+
+
+def _apply_false(tokens, start):
+    depth = 0
+    for index in range(start, len(tokens)):
+        value = tokens[index][1]
+        if depth == 0 and value in {";", "}"}:
+            return False
+        if depth == 0 and value == "id":
+            return False
+        if value == "apply" and index + 1 < len(tokens) and tokens[index + 1][1] == "false":
+            return True
+        if value in {"(", "[", "{"}:
+            depth += 1
+        elif value in {")", "]", "}"}:
+            depth = max(0, depth - 1)
+    return False
 
 
 def _gradle_facts(path, text):
     tokens = _tokens(text)
+    blocks = _plugin_blocks(tokens)
     gradlerio, java, tasks = [], [], []
     for i, token in enumerate(tokens):
         if token[0] != "identifier":
@@ -186,8 +230,10 @@ def _gradle_facts(path, text):
             cursor = i + 1
             if cursor < len(tokens) and tokens[cursor][1] == "(":
                 cursor += 1
-            if cursor >= len(tokens) or tokens[cursor][:2] != ("string", "edu.wpi.first.GradleRIO"):
+            if (cursor >= len(tokens) or tokens[cursor][0] != "string" or
+                    tokens[cursor][1] not in {"edu.wpi.first.GradleRIO", "org.wpilib.GradleRIO"}):
                 continue
+            plugin_id = tokens[cursor][1]
             cursor += 1
             if cursor < len(tokens) and tokens[cursor][1] == ")":
                 cursor += 1
@@ -195,7 +241,9 @@ def _gradle_facts(path, text):
                 expression = _expression(tokens, cursor + 1)
             else:
                 expression = []
-            gradlerio.append(_fact(path, text, token, expression, "GradleRIO"))
+            applied = (_in_plugin_block(i, blocks) and bool(expression) and
+                       not _apply_false(tokens, cursor))
+            gradlerio.append(_fact(path, text, token, expression, "GradleRIO", plugin_id=plugin_id, applied=applied))
         if value in {"sourceCompatibility", "targetCompatibility", "languageVersion", "release"}:
             cursor = i + 1
             if cursor < len(tokens) and tokens[cursor][1] == "=":
@@ -225,10 +273,15 @@ def _gradle_facts(path, text):
     return gradlerio, java, tasks
 
 
+def _in_plugin_block(index, blocks):
+    return any(start <= index < end for start, end in blocks)
+
+
 def _manifest(path, data, issues):
     record = {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "name": None,
-              "uuid": None, "version": None, "frcYear": None, "javaDependencies": [],
-              "mavenUrls": [], "jsonUrl": None, "status": "valid", "issues": []}
+              "uuid": None, "version": None, "frcYear": None, "wpilibYear": None,
+              "javaDependencies": [], "jniDependencies": [], "mavenUrls": [], "jsonUrl": None,
+              "status": "valid", "issues": []}
 
     def problem(message):
         item = _issue(path, message)
@@ -260,10 +313,22 @@ def _manifest(path, data, issues):
         else:
             record[field] = value
     year = content.get("frcYear")
-    if isinstance(year, (str, int)) and not isinstance(year, bool) and re.fullmatch(r"\d{4}", str(year)):
+    wpilib_year = content.get("wpilibYear")
+    year_valid = isinstance(year, (str, int)) and not isinstance(year, bool) and re.fullmatch(r"\d{4}", str(year))
+    wpilib_valid = (isinstance(wpilib_year, (str, int)) and not isinstance(wpilib_year, bool) and
+                    re.fullmatch(r"\d{4}(?:_alpha\d+)?", str(wpilib_year)))
+    if year is not None and not year_valid:
+        problem("Invalid frcYear; expected YYYY")
+    if wpilib_year is not None and not wpilib_valid:
+        problem("Invalid wpilibYear; expected YYYY or YYYY_alphaN")
+    if year_valid and wpilib_valid and str(wpilib_year).split("_", 1)[0] != str(year):
+        problem("Conflicting frcYear and wpilibYear declarations")
+    if not year_valid and not wpilib_valid:
+        problem("Missing or invalid frcYear or wpilibYear; no year inferred from filename")
+    if year_valid:
         record["frcYear"] = year
-    else:
-        problem("Missing or invalid frcYear; no year inferred from filename")
+    if wpilib_valid:
+        record["wpilibYear"] = wpilib_year
     for field in ("mavenUrls", "javaDependencies"):
         value = content.get(field)
         if not isinstance(value, list):
@@ -287,6 +352,24 @@ def _manifest(path, data, issues):
                 record[field].append(dependency)
             else:
                 problem("Invalid javaDependencies entry at index " + str(index))
+    for field in ("jniDependencies",):
+        value = content.get(field, [])
+        if not isinstance(value, list):
+            problem("Invalid list field: " + field)
+            continue
+        for index, item in enumerate(value):
+            if not isinstance(item, dict):
+                problem("Invalid %s entry at index %d" % (field, index))
+                continue
+            dependency = {}
+            for key in ("groupId", "artifactId", "version"):
+                val = item.get(key)
+                if not isinstance(val, str) or not val.strip():
+                    problem("Invalid %s[%d].%s" % (field, index, key))
+                    dependency[key] = None
+                else:
+                    dependency[key] = val
+            record[field].append(dependency)
     url = content.get("jsonUrl")
     if url is None or isinstance(url, str):
         record["jsonUrl"] = url
@@ -327,8 +410,10 @@ def inspect_project(root):
                     issues.append(_issue(path, "File exceeds static inspection size limit"))
                     if vendor:
                         profile["vendors"].append({"path": path, "status": "unreadable", "sha256": None,
-                                                  "name": None, "version": None, "uuid": None, "frcYear": None,
-                                                  "javaDependencies": [], "mavenUrls": [], "jsonUrl": None,
+                                                  "name": None, "version": None, "uuid": None,
+                                                  "frcYear": None, "wpilibYear": None,
+                                                  "javaDependencies": [], "jniDependencies": [],
+                                                  "mavenUrls": [], "jsonUrl": None,
                                                   "issues": [_issue(path, "File exceeds static inspection size limit")]})
                     continue
                 data = file.read_bytes()
@@ -336,8 +421,10 @@ def inspect_project(root):
                 issues.append(_issue(path, "Cannot read file: " + str(exc)))
                 if vendor:
                     profile["vendors"].append({"path": path, "status": "unreadable", "sha256": None,
-                                              "name": None, "version": None, "uuid": None, "frcYear": None,
-                                              "javaDependencies": [], "mavenUrls": [], "jsonUrl": None,
+                                              "name": None, "version": None, "uuid": None,
+                                              "frcYear": None, "wpilibYear": None,
+                                              "javaDependencies": [], "jniDependencies": [],
+                                              "mavenUrls": [], "jsonUrl": None,
                                               "issues": [_issue(path, "Cannot read file: " + str(exc))]})
                 continue
             if vendor:

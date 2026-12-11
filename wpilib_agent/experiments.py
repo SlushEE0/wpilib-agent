@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .assertions import Assertion, evaluate
+from . import native
 from .clock import ClockMap
 from .jobs import _finish as complete_cleanup
 from .nt_process import ObserverProcess
@@ -64,6 +65,18 @@ class Scenario(BaseModel):
             raise ValueError("Inputs must be ordered and strictly before experiment end")
         if len(set(self.observe)) != len(self.observe):
             raise ValueError("Observe topics must be unique")
+        limit = native.pov_limit()
+        for action in self.inputs:
+            if isinstance(action, Hid):
+                for key in action.povs:
+                    try:
+                        index = int(key)
+                    except (TypeError, ValueError, OverflowError):
+                        raise ValueError("POV index must be an integer") from None
+                    if str(index) != key:
+                        raise ValueError("POV index must be an integer")
+                    if index >= limit:
+                        raise ValueError(f"POV index {index} is unavailable for this runtime")
         for assertion in self.assertions:
             if assertion.window_s[1] > self.duration_s:
                 raise ValueError("Assertion windows must be inside the experiment")
@@ -157,28 +170,30 @@ def _samples(path, clock, start_ns):
 
 
 def _reconcile(path, expected):
-    from wpiutil.log import DataLogReader
+    from . import native
     from .logs import validate_log
 
+    adapter = native.wpilog()
     evidence = validate_log(Path(path))
     entries, markers, hid_cycles = {}, {}, set()
-    for record in DataLogReader(str(path)):
-        if record.isStart():
-            item = record.getStartData()
+    for record in adapter.records(adapter.open(path)):
+        if adapter.is_start(record):
+            item = adapter.get_start_data(record)
             entries[item.entry] = item.name
-        elif not record.isControl():
-            name = entries.get(record.getEntry())
+        elif not adapter.is_control(record):
+            name = entries.get(adapter.get_entry(record))
             if name == MARKERS:
-                for event in record.getStringArray():
+                for event in adapter.get_string_array(record):
                     decoded = json.loads(event)
                     if decoded.get("event_id") in expected and decoded.get("origin") == "host":
-                        markers[decoded["event_id"]] = record.getTimestamp()
+                        markers[decoded["event_id"]] = adapter.get_timestamp(record)
             elif name == OBSERVED:
-                hid_cycles.add(record.getTimestamp())
+                hid_cycles.add(adapter.get_timestamp(record))
     deltas = [abs(markers[key] - stamp) for key, stamp in expected.items() if key in markers and stamp in hid_cycles]
     return {"log_sha256": evidence["sha256"], "marker_count": len(markers), "expected_markers": len(expected),
             "max_hid_marker_delta_us": max(deltas, default=None),
             "verified": len(deltas) == len(expected) and max(deltas, default=0) <= 40000}
+
 
 def _capture_ended(capture):
     if capture.cancelled():
@@ -189,21 +204,31 @@ def _capture_ended(capture):
     raise OperationError("NT_DISCONNECTED", "Capture ended before the scenario completed")
 
 
-async def _wait_until(capture, deadline_ns):
-    """Wait for one schedule offset, abandoning the scenario the instant capture ends."""
+async def _wait_until(capture, deadline_ns, stop_event=None):
+    """Wait for a schedule offset or the capture's early terminal-acquisition signal."""
+    if stop_event is not None and stop_event.is_set():
+        return
     delay = (deadline_ns - time.monotonic_ns()) / 1e9
     if delay > 0:
         sleeper = asyncio.ensure_future(asyncio.sleep(delay))
+        stopper = asyncio.ensure_future(stop_event.wait()) if stop_event is not None else None
+        tasks = {sleeper, capture}
+        if stopper is not None:
+            tasks.add(stopper)
         try:
-            done, _ = await asyncio.wait({sleeper, capture}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             sleeper.cancel()
-            await asyncio.gather(sleeper, return_exceptions=True)
+            if stopper is not None:
+                stopper.cancel()
+            await asyncio.gather(*(task for task in (sleeper, stopper) if task is not None),
+                                 return_exceptions=True)
+        if stop_event is not None and stop_event.is_set():
+            return
         if capture not in done:
             return
     if capture.done():
         _capture_ended(capture)
-
 
 def _neutral_observed(observed):
     ports = observed.get("ports") or []
@@ -282,21 +307,47 @@ async def _teardown(sim, session, run, result, events, capture, observer, *, own
             result["outcome"] = "inconclusive"
         result["confidence"] = "limited"
     result["run_manifest_path"] = str(run.path / "run_manifest.json")
+    experiment_evidence = None
+    evidence_error = None
     try:
-        run.update(experiment=result)
+        evidence = json.dumps(result, ensure_ascii=False, allow_nan=False,
+                              separators=(",", ":")).encode("utf-8")
+        run.write("experiment-result.json", evidence, media_type="application/json")
+        experiment_evidence = {"artifact_path": "experiment-result.json",
+                               "sha256": hashlib.sha256(evidence).hexdigest(),
+                               "size_bytes": len(evidence),
+                               "outcome": result.get("outcome"),
+                               "confidence": result.get("confidence")}
     except Exception as error:
-        _diagnose(result, "SCENARIO_INCONCLUSIVE", f"Manifest update failed: {error}")
+        code = getattr(error, "code", "SCENARIO_INCONCLUSIVE")
+        message = f"Experiment result evidence was not written: {error}"
+        _diagnose(result, code, message)
         result["outcome"] = "error"
+        result["confidence"] = "limited"
+        evidence_error = {"code": code, "message": message}
+        result.setdefault("diagnostic_summary", evidence_error)
+    try:
+        manifest_experiment = experiment_evidence or {"outcome": result.get("outcome"),
+                                                       "confidence": result.get("confidence")}
+        if evidence_error is not None:
+            manifest_experiment["error"] = evidence_error
+        run.update(experiment=manifest_experiment)
+    except Exception as error:
+        message = f"Manifest update failed: {error}"
+        _diagnose(result, "SCENARIO_INCONCLUSIVE", message)
+        result["outcome"] = "error"
+        result["confidence"] = "limited"
+        result.setdefault("diagnostic_summary", {"code": "SCENARIO_INCONCLUSIVE", "message": message})
     try:
         partial = result["outcome"] in {"interrupted", "error"}
         run.finish({"interrupted": "cancelled", "error": "failed"}.get(result["outcome"], "completed"),
-                   partial=partial,
-                   error=result.get("diagnostic_summary") if partial else None)
+                   partial=partial, error=result.get("diagnostic_summary") if partial else None)
     except Exception as error:
-        _diagnose(result, "SCENARIO_INCONCLUSIVE", f"Manifest finalization failed: {error}")
+        message = f"Manifest finalization failed: {error}"
+        _diagnose(result, "SCENARIO_INCONCLUSIVE", message)
         result["outcome"] = "error"
-
-
+        result["confidence"] = "limited"
+        result.setdefault("diagnostic_summary", {"code": "SCENARIO_INCONCLUSIVE", "message": message})
 async def execute(sim, session, run, scenario, raw):
     observer = None
     capture = None
@@ -325,7 +376,7 @@ async def execute(sim, session, run, scenario, raw):
         capture = asyncio.create_task(observer.request("capture", root=str(run.store.root),
             data_dir=str(run.store.directory.parent.parent), topics=telemetry,
             duration_s=scenario.duration_s + 2.4, sample_limit=100000, max_rate_hz=200))
-        await _wait_until(capture, time.monotonic_ns() + 500_000_000)
+        await _wait_until(capture, time.monotonic_ns() + 500_000_000, observer.capture_stopped)
         # Neutralize only once capture is warm so the baseline is the last state
         # preceding the stimulus; any manual state is discarded here.
         await _neutralize(sim, session)
@@ -344,7 +395,9 @@ async def execute(sim, session, run, scenario, raw):
         events.extend(opening)
         for at, group in groupby(scenario.inputs, key=lambda action: action.at_s):
             deadline = start_ns + round(at * 1e9)
-            await _wait_until(capture, deadline)
+            await _wait_until(capture, deadline, observer.capture_stopped)
+            if observer.capture_stopped.is_set():
+                break
             jitter.append(max(0, time.monotonic_ns() - deadline) / 1e6)
             result["max_input_jitter_ms"] = round(max(jitter), 3)
             async with session.lock:
@@ -364,7 +417,7 @@ async def execute(sim, session, run, scenario, raw):
                     await session.exchange("marker", {"events": stamped[index:index + 8]})
             events.extend(stamped)
             expected.update({event["event_id"]: ack["cycle_us"] for event in stamped})
-        await _wait_until(capture, end_ns)
+        await _wait_until(capture, end_ns, observer.capture_stopped)
         # Final neutralization is a disabled-only release: it never grants or renews an
         # enabled lease, and it precedes simulator shutdown that logs the neutral cycle.
         async with session.lock:

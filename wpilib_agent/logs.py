@@ -9,6 +9,7 @@ import stat
 import struct
 import time
 
+from . import native
 from .workspace import OperationError
 
 MAX_FILE = 512 * 1024 * 1024
@@ -70,32 +71,29 @@ class Decoder:
                     raise ValueError("Trailing string bytes")
                 return values
             if type_str.startswith("struct:"):
-                from wpimath import geometry
-                from wpiutil import wpistruct
                 name = type_str[7:].removesuffix("[]")
+                if name == "ChassisVelocities":
+                    supplied = schemas.get("struct:ChassisVelocities", schemas.get("ChassisVelocities"))
+                    if supplied is None or supplied.strip() != CHASSIS_SCHEMA.encode():
+                        return opaque
+                    return _chassis(raw, array)
+                adapter = native.structs()
                 if name not in ("Pose2d", "Rotation2d", "Translation2d", "Pose3d"):
                     return opaque
-                cls = getattr(geometry, name)
-                required = {"struct:" + wpistruct.getTypeName(cls): wpistruct.getSchema(cls)}
-                wpistruct.forEachNested(cls, lambda key, schema: required.__setitem__(key, schema))
+                cls = adapter.geometry_class(name)
+                if cls is None:
+                    return opaque
+                required = {"struct:" + adapter.type_name(cls): adapter.schema(cls)}
+                adapter.for_each_nested(cls, lambda key, schema: required.__setitem__(key, schema))
                 for key, expected in required.items():
                     supplied = schemas.get(key, schemas.get(key.removeprefix("struct:")))
                     if supplied is None or supplied.decode("utf-8").strip() != expected.strip():
                         return opaque
-                size = wpistruct.getSize(cls)
+                size = adapter.size(cls)
                 if len(raw) % size or (not array and len(raw) != size):
                     return opaque
-                def geometry_json(obj):
-                    if name == "Rotation2d":
-                        return {"radians": obj.radians()}
-                    result = {"x": obj.X(), "y": obj.Y()}
-                    if name == "Pose2d":
-                        result["rotation"] = {"radians": obj.rotation().radians()}
-                    if name == "Pose3d":
-                        q = obj.rotation().getQuaternion()
-                        result.update(z=obj.Z(), rotation={"quaternion": {"w": q.W(), "x": q.X(), "y": q.Y(), "z": q.Z()}})
-                    return result
-                decoded = [geometry_json(wpistruct.unpack(cls, raw[i:i + size])) for i in range(0, len(raw), size)]
+                decoded = [adapter.geometry_json(name, adapter.unpack(cls, raw[i:i + size]))
+                           for i in range(0, len(raw), size)]
                 return _json(decoded if array else decoded[0])
             if type_str.startswith("proto:"):
                 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, json_format
@@ -136,6 +134,29 @@ class Decoder:
             # Descriptor and native struct parsers use extension-specific exceptions.
             return opaque
         return opaque
+
+
+CHASSIS_SCHEMA = "double vx;double vy;double omega"
+
+
+CHASSIS_FIELDS = ("vx", "vy", "omega")
+CHASSIS_SIZE = 24
+
+
+def _chassis(raw, array):
+    """Decode the alpha `struct:ChassisVelocities` payload by exact layout.
+
+    A missing or different schema was already rejected by the caller; only the
+    known 24-byte little-endian layout decodes, everything else stays opaque.
+    """
+    opaque = {"encoding": "opaque", "type": "struct:ChassisVelocities", "size": len(raw),
+              "sha256": hashlib.sha256(raw).hexdigest(), "diagnostic": "SCHEMA_UNSUPPORTED"}
+    if len(raw) % CHASSIS_SIZE or (not array and len(raw) != CHASSIS_SIZE):
+        return opaque
+    def value(offset):
+        return dict(zip(CHASSIS_FIELDS, struct.unpack_from("<3d", raw, offset)))
+    decoded = [value(offset) for offset in range(0, len(raw), CHASSIS_SIZE)]
+    return _json(decoded if array else decoded[0])
 
 
 def _identity(path):
@@ -220,44 +241,41 @@ def inspect_log(path, *, keys=None, prefix="", start_us=None, end_us=None, offse
         if not isinstance(cursor, dict) or cursor.get("sha256") != evidence["sha256"] or type(cursor.get("record_index")) is not int or cursor["record_index"] < 0:
             raise OperationError("INVALID_ARGUMENT", "Cursor does not identify this log")
         resume = cursor["record_index"]
-    try:
-        from wpiutil.log import DataLogReader
-    except ImportError as error:
-        raise OperationError("RUNTIME_UNAVAILABLE", "Install the pinned runtime extra to read WPILOG") from error
+    adapter = native.wpilog()
     entries, inventory, schemas, output = {}, {}, {}, []
     selected = set(keys or [])
     matching, index, limited, page_full = 0, -1, False, False
-    reader = DataLogReader(str(path))
-    if not reader.isValid():
+    reader = adapter.open(path)
+    if not adapter.is_valid(reader):
         raise OperationError("LOG_FORMAT", "Native reader rejected WPILOG", partial=True)
     try:
-        for index, record in enumerate(reader):
+        for index, record in enumerate(adapter.records(reader)):
             if time.monotonic() > deadline:
                 limited = True
                 break
-            if record.isStart():
-                data = record.getStartData()
+            if adapter.is_start(record):
+                data = adapter.get_start_data(record)
                 item = {"entry_id": data.entry, "name": data.name, "type": data.type, "metadata": data.metadata,
                         "start_record_index": index, "finished": False, "sample_count": 0}
                 entries[data.entry] = item
                 inventory[(data.entry, index)] = item
-            elif record.isFinish():
-                if record.getFinishEntry() in entries:
-                    entries.pop(record.getFinishEntry())["finished"] = True
-            elif record.isSetMetadata():
-                data = record.getSetMetadataData()
+            elif adapter.is_finish(record):
+                if adapter.get_finish_entry(record) in entries:
+                    entries.pop(adapter.get_finish_entry(record))["finished"] = True
+            elif adapter.is_set_metadata(record):
+                data = adapter.get_set_metadata_data(record)
                 if data.entry in entries:
                     entries[data.entry]["metadata"] = data.metadata
-            elif not record.isControl():
-                item = entries.get(record.getEntry())
+            elif not adapter.is_control(record):
+                item = entries.get(adapter.get_entry(record))
                 if item is None:
                     raise ValueError("Data record has no active start record")
                 item["sample_count"] += 1
-                name, timestamp = item["name"], record.getTimestamp()
+                name, timestamp = item["name"], adapter.get_timestamp(record)
                 if "/.schema/" in name:
                     schema_name = name.split("/.schema/", 1)[1]
-                    if record.getSize() <= MAX_VALUE and (schema_name in schemas or len(schemas) < 256):
-                        raw = record.getRaw()
+                    if adapter.get_size(record) <= MAX_VALUE and (schema_name in schemas or len(schemas) < 256):
+                        raw = adapter.get_raw(record)
                         if sum(map(len, schemas.values())) - len(schemas.get(schema_name, b"")) + len(raw) <= 4 * MAX_VALUE:
                             schemas[schema_name] = raw
                 if not selected or name not in selected or not name.startswith(prefix) or index < resume:
@@ -271,8 +289,8 @@ def inspect_log(path, *, keys=None, prefix="", start_us=None, end_us=None, offse
                     page_full = True
                     break
                 output.append({"name": name, "type": item["type"], "metadata": item["metadata"],
-                               "value": Decoder.decode(item["type"], record.getRaw(), schemas),
-                               "evidence": {"sha256": evidence["sha256"], "entry_id": record.getEntry(),
+                               "value": Decoder.decode(item["type"], adapter.get_raw(record), schemas),
+                               "evidence": {"sha256": evidence["sha256"], "entry_id": adapter.get_entry(record),
                                             "record_index": index, "timestamp_us": timestamp}})
     except Exception as error:
         if isinstance(error, OperationError):
