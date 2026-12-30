@@ -17,12 +17,14 @@ from .clock import ClockMap
 from .jobs import _finish as complete_cleanup
 from .nt_process import ObserverProcess
 from .simulation import neutral, patched_port
+from .telemetry import _struct_units
 from .workspace import OperationError
 
 PORT = Annotated[int, Field(ge=0, le=5)]
 NT_PREFIX = "/AdvantageKit"
 OBSERVED = "/RealOutputs/WPILibAgent/ObservedState"
 MARKERS = "/RealOutputs/WPILibAgent/Events"
+CYCLES = "/RealOutputs/WPILibAgent/CycleSequence"
 
 
 class Input(BaseModel):
@@ -195,6 +197,110 @@ def _reconcile(path, expected):
             "verified": len(deltas) == len(expected) and max(deltas, default=0) <= 40000}
 
 
+def _log_unit(type_str, metadata, schemas):
+    try:
+        declared = json.loads(metadata or "{}").get("unit")
+    except (ValueError, AttributeError):
+        declared = None
+    return declared or _struct_units(type_str, schemas) or "unitless"
+
+
+def _recorded(path, observe, clock, start_ns, duration_s):
+    """Rebuild per-cycle state from the robot log, or return None without a cycle counter.
+
+    AdvantageKit queues a full snapshot each cycle and its writer appends only
+    fields that changed, so a value holds until its next record. That is exact
+    at every logged cycle, even after a drop, because the writer compares with
+    the last snapshot it received. The bridge's contiguous counter proves which
+    cycles were logged. A held value is the robot's last recorded output; it
+    does not prove that robot code recorded it again in that cycle.
+    """
+    from .logs import Decoder
+
+    adapter = native.wpilog()
+    wanted = {topic.removeprefix(NT_PREFIX): topic for topic in observe if topic.startswith(NT_PREFIX + "/")}
+    entries, schemas, state, pending, rows, cycles = {}, {}, {}, {}, [], []
+
+    def flush(stamp, sequence):
+        # Decode at the end of the cycle: a schema may follow its first value.
+        for name, (item, raw, changed, index) in pending.items():
+            value = Decoder.decode(item.type, raw, schemas)
+            if name == OBSERVED:
+                value = json.loads(value)
+            state[name] = (value, _log_unit(item.type, item.metadata, schemas), changed, index)
+        pending.clear()
+        if sequence is None:
+            return
+        mapped = clock.at_cycle(stamp)
+        if mapped is None:
+            return
+        at = (mapped["host_ns"] - start_ns) / 1e9
+        cycles.append((at, sequence))
+        for name, (value, unit, changed, index) in state.items():
+            evidence = {"basis": "recorded_cycle_state", "log_timestamp_us": stamp, "cycle_sequence": sequence,
+                        "value_recorded_at_us": changed, "record_index": index, "held": changed != stamp}
+            if name == OBSERVED:
+                rows.extend(dict(topic=f'/WPILibAgent/HID/{port["port"]}', value=port, at_s=at, unit="unitless",
+                                 epoch=["log"], initial=False, evidence=evidence) for port in value["ports"])
+            else:
+                rows.append(dict(topic=wanted[name], value=value, at_s=at, unit=unit, epoch=["log"],
+                                 initial=False, evidence=evidence))
+
+    stamp = sequence = None
+    for index, record in enumerate(adapter.records(adapter.open(path))):
+        if adapter.is_start(record):
+            item = adapter.get_start_data(record)
+            entries[item.entry] = item
+            continue
+        if adapter.is_control(record):
+            continue
+        item = entries.get(adapter.get_entry(record))
+        if item is None:
+            continue
+        name = item.name
+        if "/.schema/" in name:
+            schemas[name.split("/.schema/", 1)[1]] = bytes(adapter.get_raw(record))
+        elif name == "/Timestamp":
+            # The writer appends the timestamp first, so it closes the previous cycle.
+            if stamp is not None:
+                flush(stamp, sequence)
+            stamp, sequence = adapter.get_timestamp(record), None
+        elif name == CYCLES:
+            sequence = Decoder.decode(item.type, adapter.get_raw(record))
+        elif name == OBSERVED or name in wanted:
+            pending[name] = (item, bytes(adapter.get_raw(record)), adapter.get_timestamp(record), index)
+    if stamp is not None:
+        flush(stamp, sequence)
+    if not cycles:
+        return None
+    window = [item for item in cycles if 0 <= item[0] <= duration_s]
+    lost = sum(max(0, b[1] - a[1] - 1) for a, b in zip(window, window[1:]))
+    ordered = all(b[1] > a[1] for a, b in zip(window, window[1:]))
+    gaps = [b[0] - a[0] for a, b in zip(window, window[1:])]
+    covered = bool(window and window[0][0] <= .1 and window[-1][0] >= duration_s - .1)
+    return {"rows": rows, "cycles": len(window), "lost_cycles": lost, "max_cycle_gap_s": max(gaps, default=None),
+            "complete": bool(covered and ordered and not lost and max(gaps, default=1.) <= .1)}
+
+
+def _judge_recorded(scenario, recorded, live, *, schedule_complete, clock_uncertainty_s):
+    """Evaluate the recorded cycles; live NT evidence may only weaken the result."""
+    rows = recorded["rows"]
+    missing = set(scenario.observe) - {row["topic"] for row in rows}
+    sound = recorded["complete"] and schedule_complete
+    topics = set(scenario.observe) | {f"/WPILibAgent/HID/{port}" for port in range(6)}
+    evaluation = evaluate(scenario.assertions, rows, missing=missing, uncertain=() if sound else topics,
+                          possible_loss=bool(recorded["lost_cycles"]), upstream_loss_count=recorded["lost_cycles"],
+                          clock_uncertainty_s=clock_uncertainty_s)
+    status = evaluation["status"]
+    if status == "passed" and not sound:
+        status = "inconclusive"
+    for item, observed in zip(evaluation["assertions"], live):
+        if item["status"] == "passed" and observed["status"] == "failed":
+            item.update(status="inconclusive", reason="live observation contradicts the recorded log")
+            status = "inconclusive" if status == "passed" else status
+    return evaluation["assertions"], status, missing
+
+
 def _capture_ended(capture):
     if capture.cancelled():
         raise OperationError("NT_DISCONNECTED", "Capture was cancelled before the scenario completed")
@@ -354,6 +460,7 @@ async def execute(sim, session, run, scenario, raw):
     expected = {}
     events = []
     jitter = []
+    schedule_complete = True
     result = {"experiment_id": run.run_id, "session_id": session.id, "outcome": "error", "confidence": "limited",
               "time_basis": "wall-clock with measured jitter"}
     try:
@@ -397,6 +504,7 @@ async def execute(sim, session, run, scenario, raw):
             deadline = start_ns + round(at * 1e9)
             await _wait_until(capture, deadline, observer.capture_stopped)
             if observer.capture_stopped.is_set():
+                schedule_complete = False
                 break
             jitter.append(max(0, time.monotonic_ns() - deadline) / 1e6)
             result["max_input_jitter_ms"] = round(max(jitter), 3)
@@ -418,6 +526,8 @@ async def execute(sim, session, run, scenario, raw):
             events.extend(stamped)
             expected.update({event["event_id"]: ack["cycle_us"] for event in stamped})
         await _wait_until(capture, end_ns, observer.capture_stopped)
+        if observer.capture_stopped.is_set():
+            schedule_complete = False
         # Final neutralization is a disabled-only release: it never grants or renews an
         # enabled lease, and it precedes simulator shutdown that logs the neutral cycle.
         async with session.lock:
@@ -448,7 +558,7 @@ async def execute(sim, session, run, scenario, raw):
         closing = [_event(session, run, "nt.capture.stop")]
         for item in assertions:
             label = {"passed": "pass", "failed": "fail"}.get(item["status"], item["status"])
-            closing.append(_event(session, run, "assert." + label, details={"name": item.get("name")}))
+            closing.append(_event(session, run, "assert." + label, details={"name": item.get("name"), "basis": "live_nt"}))
         closing.append(_event(session, run, "session.stop"))
         await _markers(session, closing)
         events.extend(closing)
@@ -469,6 +579,29 @@ async def execute(sim, session, run, scenario, raw):
         if log_copy is None:
             raise OperationError("LOG_FORMAT", "Experiment did not produce a robot WPILOG")
         same_log = await asyncio.to_thread(_reconcile, str(log_copy), expected)
+        uncertainty = quality["uncertainty_us"] / 1e6 if quality.get("uncertainty_us") is not None else None
+        recorded = await asyncio.to_thread(_recorded, str(log_copy), scenario.observe, clock, start_ns, scenario.duration_s)
+        result["evidence_basis"] = "live_nt"
+        if recorded is not None:
+            live = assertions
+            assertions, decision, missing = _judge_recorded(scenario, recorded, live,
+                                                            schedule_complete=schedule_complete,
+                                                            clock_uncertainty_s=uncertainty)
+            if not quality["valid"] and decision == "passed":
+                decision = "inconclusive"
+            result.update(evidence_basis="recorded_cycle_state",
+                          recorded_cycles={key: recorded[key] for key in ("cycles", "lost_cycles", "max_cycle_gap_s", "complete")},
+                          live_observation={"status": evaluation["status"], "partial": summary["partial"],
+                                            "error": summary.get("error"),
+                                            "possible_upstream_loss": summary["possible_upstream_loss"],
+                                            "assertions": [{key: item.get(key) for key in ("name", "status", "reason")} for item in live]})
+            for item in assertions:
+                label = {"passed": "pass", "failed": "fail"}.get(item["status"], item["status"])
+                events.append(_event(session, run, "assert." + label,
+                                     details={"name": item.get("name"), "basis": "recorded_cycle_state"}))
+        result["schedule_complete"] = schedule_complete
+        if not schedule_complete and decision == "passed":
+            decision = "inconclusive"
         if not same_log["verified"]:
             decision = "inconclusive" if decision == "passed" else decision
         result.update(outcome=decision, confidence="full" if decision == "passed" else "limited",

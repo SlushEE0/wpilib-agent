@@ -39,6 +39,7 @@
   "nt_proof_topic": "/WPILibAgent/SessionProof",
   "nt_server": {"listen_address": "127.0.0.1", "port": 5810, "mdns": "", "replay": "local-only"},
   "logger_output_keys": [
+    "WPILibAgent/CycleUs", "WPILibAgent/CycleSequence",
     "WPILibAgent/ObservedState", "WPILibAgent/Events",
     "WPILibAgent/EventSequence", "WPILibAgent/LastEventKind",
     "WPILibAgent/HID/<port>/Axes", "WPILibAgent/HID/<port>/Buttons",
