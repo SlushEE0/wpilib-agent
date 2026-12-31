@@ -183,6 +183,7 @@ public final class AgentSimBridge implements AutoCloseable {
   private long leaseDeadline = Long.MAX_VALUE;
   private long stateSeq;
   private long eventSequence;
+  private long cycleSequence;
   private String lastEventKind = "";
   private JsonObject pending;
   private boolean stopping;
@@ -457,6 +458,8 @@ public final class AgentSimBridge implements AutoCloseable {
 
   private void log(long cycle, JsonObject observed) {
     org.littletonrobotics.junction.Logger.recordOutput("WPILibAgent/CycleUs", cycle);
+    // Contiguous count of logged robot cycles: a skipped number is a cycle the logger dropped.
+    org.littletonrobotics.junction.Logger.recordOutput("WPILibAgent/CycleSequence", ++cycleSequence);
     org.littletonrobotics.junction.Logger.recordOutput("WPILibAgent/ObservedState", JSON.toJson(observed));
     org.littletonrobotics.junction.Logger.recordOutput("WPILibAgent/Events", events.toArray(String[]::new));
     org.littletonrobotics.junction.Logger.recordOutput("WPILibAgent/EventSequence", eventSequence);

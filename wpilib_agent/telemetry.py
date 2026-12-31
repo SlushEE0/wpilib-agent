@@ -6,6 +6,7 @@ queue overflow is not measurable; a full drain is evidence of *possible* loss.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import deque
 import fnmatch
 import hashlib
@@ -26,6 +27,9 @@ MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_VALUE_BYTES = 1024 * 1024
 
 MAX_CAPTURE_RECORD_BYTES = 2 * MAX_VALUE_BYTES
+# Small payloads stay in their own row. One synced file, manifest rewrite and
+# quota scan per struct sample cannot keep up with a 50 Hz robot loop.
+INLINE_RAW_BYTES = 1024
 WRITER_QUEUE_ITEMS = 64
 WRITER_QUEUE_BYTES = 8 * 1024 * 1024
 WRITER_PREVIEW_BYTES = 256 * 1024
@@ -214,6 +218,10 @@ class _CaptureWriter:
         new_blob_bytes = 0
         if raw is None:
             data = body
+        elif len(raw) <= INLINE_RAW_BYTES:
+            record["raw"] = {"encoding": "base64", "sha256": hashlib.sha256(raw).hexdigest(),
+                             "size_bytes": len(raw), "data": base64.b64encode(raw).decode("ascii")}
+            data = (_json(record) + "\n").encode()
         else:
             digest = hashlib.sha256(raw).hexdigest()
             relative = "captures/blobs/" + digest
@@ -228,7 +236,7 @@ class _CaptureWriter:
         reserve = CAPTURE_FOOTER_RESERVE_BYTES
         if self._size + len(data) + new_blob_bytes + reserve > MAX_CAPTURE_BYTES:
             raise OperationError("CAPTURE_LIMIT", "Capture byte limit reached")
-        if raw is not None:
+        if relative is not None:
             self._blob(raw, relative, digest, blob_path)
         self._write_row(data, reserve=reserve)
         encoded = _json(record).encode()

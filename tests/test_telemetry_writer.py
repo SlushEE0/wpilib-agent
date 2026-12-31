@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -72,6 +74,22 @@ class CaptureWriterTests(unittest.TestCase):
         self.assertTrue(queue.put("third", 5))
         self.assertEqual(queue.get(), ("second", 5))
 
+    def test_small_payloads_stay_in_their_row_without_extra_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = _FakeRun(directory)
+            writer = _CaptureWriter(run, "captures/inline.jsonl", "inline", ["/x"], 0)
+            writer.start()
+            writer.wait_ready()
+            payload = bytes(range(24))
+            self.assertTrue(writer.submit((json.dumps({"kind": "sample", "seq": 1}) + "\n").encode(), payload))
+            writer.close({"partial": False, "error": None, "filtered": {}, "possible_upstream_loss": False})
+            writer.join()
+            rows = [json.loads(line) for line in run.file("captures/inline.jsonl").read_text().splitlines()]
+            raw = next(row for row in rows if row["kind"] == "sample")["raw"]
+            self.assertEqual(base64.b64decode(raw["data"]), payload)
+            self.assertEqual(raw["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(run.writes, [])
+
     def test_writer_commits_rows_and_blobs_in_fifo_order(self):
         with tempfile.TemporaryDirectory() as directory:
             run = _FakeRun(directory)
@@ -79,7 +97,7 @@ class CaptureWriterTests(unittest.TestCase):
             writer.start()
             writer.wait_ready()
             self.assertTrue(writer.submit((json.dumps({"kind": "sample", "seq": 1}) + "\n").encode()))
-            self.assertTrue(writer.submit((json.dumps({"kind": "sample", "seq": 2}) + "\n").encode(), b"raw"))
+            self.assertTrue(writer.submit((json.dumps({"kind": "sample", "seq": 2}) + "\n").encode(), b"raw" * 1024))
             writer.close({"partial": False, "error": None, "filtered": {},
                           "possible_upstream_loss": False, "backpressure": False})
             result = writer.join()
